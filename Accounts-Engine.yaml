@@ -47,6 +47,13 @@ Parameters:
     ConstraintDescription: 'Must be empty or a 12-digit AWS account ID.'
     Description: "If set, The stack will trigger lambda to update the provisioned product and tag it accordingly, this will allow the lifecycle to trigger the automation, if not provided, user must manually update 1 account to trigger the automation"
 
+  AccountsToSkip:
+    Type: String
+    Default: ''
+    AllowedPattern: '^\s*$|^\s*\d{12}(\s*,\s*\d{12})*\s*$'
+    ConstraintDescription: 'Must be empty or a comma-separated list of 12-digit AWS account IDs, such as 111122223333,444455556666.'
+    Description: List Of Accounts To Skip
+
 Conditions:
   EventRuleEnabled: !Equals [!Ref EnableEventRule, 'true']
   HasAutomationTargetAccount: !Not [!Equals [!Ref AutomationTargetAccountId, '']]
@@ -71,6 +78,7 @@ Metadata:
           default: "Optional parameters"
         Parameters:
           - AutomationTargetAccountId
+          - AccountsToSkip
     ParameterLabels:
         EnableEventRule:
           default: Activate Or DeactivateThe EventBridge Rule
@@ -86,6 +94,8 @@ Metadata:
           default: Identity Center region
         AutomationTargetAccountId:
           default: Account ID to update first
+        AccountsToSkip:
+          default: comma-separated list of Account IDs that the automation must completely ignore, this list is skipped until removed from this parameter.
 
 Resources:
 
@@ -200,6 +210,7 @@ Resources:
           TAG_STARTED: !Ref TagStartedKey
           TAG_COMPLETED: !Ref TagCompletedKey
           IDENTITY_CENTER_REGION: !Ref IdentityCenterRegion
+          ACCOUNTS_TO_SKIP: !Ref AccountsToSkip
       Code:
         ZipFile: |
           import os
@@ -220,6 +231,27 @@ Resources:
           TAG_STARTED = os.getenv("TAG_STARTED", "UpdateStarted")
           TAG_COMPLETED = os.getenv("TAG_COMPLETED", "UpdateCompleted")
           IDENTITY_CENTER_REGION = (os.getenv("IDENTITY_CENTER_REGION") or "").strip()
+          ACCOUNTS_TO_SKIP_RAW = os.getenv("ACCOUNTS_TO_SKIP", "")
+
+
+          def _parse_accounts_to_skip(raw: str | None) -> set[str]:
+              out = set()
+              invalid = []
+              for item in (raw or "").split(","):
+                  account_id = item.strip()
+                  if not account_id:
+                      continue
+                  if not (account_id.isdigit() and len(account_id) == 12):
+                      invalid.append(account_id)
+                  else:
+                      out.add(account_id)
+
+              if invalid:
+                  raise ValueError(f"Invalid AccountsToSkip value(s): {', '.join(invalid)}. Expected comma-separated 12-digit account IDs.")
+              return out
+
+
+          ACCOUNTS_TO_SKIP = _parse_accounts_to_skip(ACCOUNTS_TO_SKIP_RAW)
 
           _CACHE = {
               "mgmt": None,
@@ -518,7 +550,10 @@ Resources:
               # 1) Mark completed account from lifecycle event
               completed_acct, completed_ts = _extract_completed_account(event)
               if completed_acct and completed_ts:
-                  _tag_account_if_exists(org, completed_acct, TAG_COMPLETED, completed_ts)
+                  if completed_acct in ACCOUNTS_TO_SKIP:
+                      log.info("Ignoring completion tag for skipped account %s because it is configured in AccountsToSkip", completed_acct)
+                  else:
+                      _tag_account_if_exists(org, completed_acct, TAG_COMPLETED, completed_ts)
 
               # 2) Respect global max concurrency
               in_change = _count_pps_under_change(sc, MAX_IN_CHANGE)
@@ -529,9 +564,9 @@ Resources:
 
               mgmt_id = _management_account_id(org)
               lz_core = _core_accounts_from_landing_zone_manifest(ct)
-              ignore_ids = {x for x in ([mgmt_id] if mgmt_id else [])} | set(lz_core)
+              ignore_ids = {x for x in ([mgmt_id] if mgmt_id else [])} | set(lz_core) | set(ACCOUNTS_TO_SKIP)
 
-              log.info("Ignoring accounts (mgmt + landing zone core): %s", sorted(ignore_ids) if ignore_ids else "(none)")
+              log.info("Ignoring accounts (mgmt + landing zone core + AccountsToSkip): %s", sorted(ignore_ids) if ignore_ids else "(none)")
               identity_store_id = _discover_identity_store_id(sso)
               log.info("IdentityStoreId: %s", identity_store_id or "(not found)")
 
@@ -848,6 +883,7 @@ Resources:
           TAG_STARTED: !Ref TagStartedKey
           AUTOMATION_TARGET_ACCOUNT_ID: !Ref AutomationTargetAccountId
           IDENTITY_CENTER_REGION: !Ref IdentityCenterRegion
+          ACCOUNTS_TO_SKIP: !Ref AccountsToSkip
       Code:
         ZipFile: |
           import os
@@ -869,6 +905,7 @@ Resources:
           TAG_STARTED = os.getenv("TAG_STARTED", "UpdateStarted")
           IDENTITY_CENTER_REGION = (os.getenv("IDENTITY_CENTER_REGION") or "").strip()
           AUTOMATION_TARGET_ACCOUNT_ID = os.getenv("AUTOMATION_TARGET_ACCOUNT_ID", "")
+          ACCOUNTS_TO_SKIP_RAW = os.getenv("ACCOUNTS_TO_SKIP", "")
           
           _CACHE = {
               "identity_store_id": None,
@@ -893,6 +930,27 @@ Resources:
               if v.isdigit() and len(v) == 12:
                   return v
               return None
+
+
+          def _parse_accounts_to_skip(raw: str | None) -> set[str]:
+              out = set()
+              invalid = []
+              for item in (raw or "").split(","):
+                  account_id = item.strip()
+                  if not account_id:
+                      continue
+                  normalized = _normalize_account_id(account_id)
+                  if not normalized:
+                      invalid.append(account_id)
+                  else:
+                      out.add(normalized)
+
+              if invalid:
+                  raise ValueError(f"Invalid AccountsToSkip value(s): {', '.join(invalid)}. Expected comma-separated 12-digit account IDs.")
+              return out
+
+
+          ACCOUNTS_TO_SKIP = _parse_accounts_to_skip(ACCOUNTS_TO_SKIP_RAW)
           
           
           
@@ -1127,6 +1185,10 @@ Resources:
               account_id = _normalize_account_id(account_id)
               if not account_id:
                   return {"status": "error", "message": "Missing or invalid AccountId (expected 12-digit account ID)."}
+
+              if account_id in ACCOUNTS_TO_SKIP:
+                  log.info("Skipping accountId=%s because it is configured in AccountsToSkip", account_id)
+                  return {"status": "skip-configured-account", "accountId": account_id}
           
               log.info("Single-account starter: accountId=%s tagStartedKey=%s",
                        account_id, TAG_STARTED)
@@ -1308,7 +1370,7 @@ Resources:
                   result = _run_single_account_update(target)
                   st = (result or {}).get("status") or ""
           
-                  if st in ("started", "pp-in-change"):
+                  if st in ("started", "pp-in-change", "skip-configured-account"):
                       _send_cfn_response(event, context, "SUCCESS", st, data=result, physical_id=physical_id)
                   else:
                       _send_cfn_response(event, context, "FAILED", json.dumps(result)[:1024], data=result, physical_id=physical_id)
@@ -1329,6 +1391,7 @@ Resources:
     Properties:
       ServiceToken: !GetAtt AccountsStarterFunction.Arn
       TargetAccountId: !Ref AutomationTargetAccountId
+      AccountsToSkip: !Ref AccountsToSkip
 
   StartAutomationCustomResource:
     Condition: HasTargetAndNoAutoAdd
@@ -1338,6 +1401,7 @@ Resources:
     Properties:
       ServiceToken: !GetAtt AccountsStarterFunction.Arn
       TargetAccountId: !Ref AutomationTargetAccountId
+      AccountsToSkip: !Ref AccountsToSkip
 
   PortfolioAccessRole:
     Condition: AutoAddPortfolioAccessEnabled
