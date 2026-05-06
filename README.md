@@ -4,7 +4,7 @@
 ![IaC](https://img.shields.io/badge/IaC-CloudFormation-orange)
 ![Architecture](https://img.shields.io/badge/Architecture-Event--Driven-green)
 ![Scale](https://img.shields.io/badge/Scale-Enterprise-red)
-
+![Version](https://img.shields.io/badge/Version-2.0-blue)
 
 > **Disclaimer:** Code is provided as-is to demonstrate a concept or workflow for AWS customers. You are responsible for ensuring it meets your requirements and for thoroughly reviewing and testing it in a sandbox environment before deploying to production.
 
@@ -25,8 +25,10 @@
   * [Architecture](#architecture)
     * [Organizational Unit](#organizational-units)
       * [Organizational Units Engine Behavior Deep-Dive](#organizational-units-engine-deployment-behavior-deep-dive)
+      * [Organizational Units Engine Deployment Configuration](#ou-engine-deployment-configuration)
     * [Accounts](#accounts)
       * [Accounts Engine Behavior Deep-Dive](#accounts-engine-deployment-behavior-deep-dive)
+      * [Accounts Engine Deployment Configuration](#accounts-engine-deployment-configuration)
 * [FAQs](#faqs)
 * [Cleanup](#cleanup)
 * [Tenets](#tenets)
@@ -159,7 +161,7 @@ We start with account-level automation and then move to Organizational Unit auto
 Before deploying this solution, ensure:
 
 1. A functional Control Tower environment.
-2. **All accounts must** be in a non-error state to ensure smooth automation flow.
+2. **All accounts must** be in a non-error state to ensure a smooth automation workflow. Please refer to **[FAQs](#faqs-7)** if you would like to exclude specific OUs or accounts from the automation.
 3. Sufficient permissions to deploy the CloudFormation stack and all associated resources.
 4. Sufficient permissions to create the IAM roles defined in the template.
 
@@ -204,6 +206,7 @@ Let’s take a look at the organizational unit Automation workflow. The diagram 
        4. Lambda Permission Set
           1. PermissionForRegisterRuleToInvokeLambda
    2. The stack deploys additional resources based on the configuration provided. Let us take a closer look at the available parameters.
+   ## OU Engine Deployment Configuration
   ![alt text](Images/OU-Parameters.png)
    
    1. Activate Or Deactivate The EventBridge Rule
@@ -254,11 +257,18 @@ Let’s take a look at the organizational unit Automation workflow. The diagram 
       1. When the landing zone version is updated, the current baseline for all OUs except for the `core` and `root` may no longer be compatible with the updated landing zone version. If `ResetEnabledBaseline` is invoked in this state, the outdated baseline will be used and the operation will fail.
       2. In this scenario, `UpdateEnabledBaseline` must be used instead of `ResetEnabledBaseline`. If this parameter is set to `true`, the Lambda function `OUBaselineAutomationFunction` checks whether the enabled baseline is [compatible with the landing zone](https://docs.aws.amazon.com/controltower/latest/userguide/table-of-baselines.html). If it is not compatible, the function performs an update. Otherwise, it proceeds with a reset.
 
-   6. Organizational Unit ID to reset first
+   6. List Of OUs To Skip <a id="ou-parameters-6"></a>
 
-      1. If set to `yes`, the Lambda function will be updated to pass the OU ID.
+      1. A comma-separated list of OU IDs that the automation will completely ignore until they are removed from the parameter value.
+      2. This parameter can be used to exclude OUs that are still undergoing remediation or investigation, allowing the automation to continue processing the remaining OUs without interruption.
+
+   7. Organizational Unit ID to reset first <a id="ou-parameters-7"></a>
+
+      1. If a value is provided, the Lambda function will be updated to pass the OU ID accordingly.
       2. CloudFormation will also create the custom resource `StartAutomationCustomResourceWithPortfolioAccess` to trigger `OUBaselineAutomationFunction` and provide the OU ID specified in this parameter.
-
+      3. If the OU ID provided exists in **[List Of OUs To Skip](#ou-parameters-6)**, the operation will be skipped and no OU will be re-registered. You must update the parameter value and provide an OU ID that is not included in **[List Of OUs To Skip](#ou-parameters-6)**.
+ 
+      
 ### Accounts
 
 Let’s take a look at the Accounts Automation workflow. The diagram below illustrates the components that we will deep-dive into.
@@ -295,6 +305,7 @@ Let’s take a look at the Accounts Automation workflow. The diagram below illus
    2. All log groups created by the stack are configured with a **Retain** policy. This means they are not deleted when the stack is removed, allowing you to preserve logs for troubleshooting and audit purposes. 
 
    3. The stack deploys additional resources based on the configuration provided. Let us take a closer look at the available parameters. 
+       ## Accounts Engine Deployment Configuration
       ![alt text](Images/Parameters.png)
    
       1. Activate Or Deactivate The EventBridge Rule
@@ -342,19 +353,25 @@ Let’s take a look at the Accounts Automation workflow. The diagram below illus
          1. This parameter specifies the Region where the IAM Identity Center instance used by Control Tower is deployed. For Control Tower managed instances, this is typically the home Region. 
          2. If a self-managed Identity Center instance is used, it may reside in a different Region. In that case, provide the appropriate Region. 
          3. The Lambda function `AccountsEngineFunction` uses this value to retrieve user details such as `SSOUserEmail`, `SSOUserFirstName`, and `SSOUserLastName`. 
-   
-      6. Account ID to update first
-   
-         1. The value must correspond to a Control Tower managed account in an active state. 
-         2. If set to `false`, you must manually update at least one managed account to initiate the automation. 
-         3. If a valid account ID is provided, the stack creates the following additional resources:<a id="deep-dive-363"></a>
+
+      6. List Of Accounts To Skip <a id="accounts-parameters-6"></a>
+
+         1. A comma-separated list of Account IDs that the automation will completely ignore until they are removed from the parameter value.
+         2. This parameter can be used to exclude accounts that are still undergoing remediation or investigation, allowing the automation to continue processing the remaining accounts without interruption.
+
+      7. Account ID to update first <a id="accounts-parameters-7"></a>
+
+         1. If the Account ID provided exists in **[List Of Accounts To Skip](#accounts-parameters-6)**, the operation will be skipped and Account will be updated. You must update the parameter value and provide ID that is not included in **[List Of Accounts To Skip](#accounts-parameters-6)**.
+         2. The value must correspond to a Control Tower managed account in an active state. 
+         3. If set to `false`, you must manually update at least one managed account to initiate the automation. 
+         4. If a valid account ID is provided, the stack creates the following additional resources:<a id="deep-dive-363"></a>
    
             1. Lambda function: `AccountsStarterFunction`
             2. CloudWatch Log Group: `AccountsStarterLogGroup`
             3. Lambda Permission Set: `AllowCloudFormationInvokeStarter`
             4. Custom Resource: `StartAutomationCustomResourceWithPortfolioAccess` 
    
-      7. Auto-associate Lambda role with Account Factory portfolio
+      8. Auto-associate Lambda role with Account Factory portfolio
    
          1. This parameter determines whether the stack automatically associates the IAM role `AccountsEngineRole` with the Account Factory portfolio. This enables the `AccountsEngineFunction` to call the `UpdateProvisionedProduct` API. 
          2. If set to `true`, the stack creates the following additional resources:<a id="deep-dive-372"></a>
@@ -364,7 +381,6 @@ Let’s take a look at the Accounts Automation workflow. The diagram below illus
             3. Lambda Function: `PortfolioAccessFunction`
             4. Custom Resource: `AutoAddEngineRoleToAccountFactoryPortfolio` 
 
-
 ---
   ## Lambda Functions Logic Deep-Dive
 
@@ -372,6 +388,7 @@ Let’s take a look at the Accounts Automation workflow. The diagram below illus
    1. AccountsEngineFunction <a id="lambda-logic-1"></a>
    
       1. As described in **[3.1.2](#deep-dive-312)** and **[3.4.1](#deep-dive-341)**, this Lambda is automatically invoked only when the EventBridge rule is enabled and the lifecycle update status is `SUCCEEDED`. 
+      2. The Lambda function begins by checking whether the account is included in the **[List Of Accounts To Skip](#accounts-parameters-6)** parameter. If the account is present in the list, the operation is skipped, and you must provide a different account ID that is not included in the **[List Of Accounts To Skip](#accounts-parameters-6)** parameter.
       2. The function begins by retrieving the account ID from the incoming payload, then tags the account using the value defined for the `TagCompletedKey` parameter. The tag value is set to the timestamp included in the payload. 
       3. It then evaluates how many accounts are currently in an `UNDER_CHANGE` state and compares this count to the configured maximum (`MaxInChange`). If the number is below the limit, processing continues. Otherwise, the function exits gracefully and    logs that no update slots are currently available. 
       4. The function retrieves all accounts in the organization, sorts them by OU order, and identifies the first Control Tower managed account that does not have the `TagStartedKey` applied. 
@@ -432,12 +449,12 @@ Let’s take a look at the Accounts Automation workflow. The diagram below illus
    4. AccountsStarterFunction
    
       > This Lambda is created only when the parameter `AutomationTargetAccountId` is provided with a Control Tower managed account ID, as described in **[3.6.3](#deep-dive-363)**. 
-   
-      1. The function follows the same logic as **[AccountsEngineFunction](#lambda-logic-1)** but operates only on the specified account. 
-      2. It handles a single account and does not perform organization-wide discovery. 
-      3. Only the `TagStartedKey` is applied, as the function runs once for a single account. The `TagCompletedKey` is not used. 
-      4. The function is not re-invoked by automation. 
-      5. It uses the `AccountsEngineRole`, ensuring consistent permissions without introducing additional roles. 
+      1. The Lambda function begins by checking whether the account provided in **[Account ID to update first](#accounts-parameters-7)** is included in the **[List Of Accounts To Skip](#accounts-parameters-6)** parameter. If the account is present in the skip list, the operation is skipped and no account will be updated, and you must provide a different account ID to **[Account ID to update first](#accounts-parameters-7)** that is not included in **[List Of Accounts To Skip](#accounts-parameters-6)**.
+      2. The function follows the same logic as **[AccountsEngineFunction](#lambda-logic-1)** but operates only on the specified account. 
+      3. It handles a single account and does not perform organization-wide discovery. 
+      4. Only the `TagStartedKey` is applied, as the function runs once for a single account. The `TagCompletedKey` is not used. 
+      5. The function is not re-invoked by automation. 
+      6. It uses the `AccountsEngineRole`, ensuring consistent permissions without introducing additional roles. 
 
 ---
 
@@ -474,6 +491,11 @@ Let’s take a look at the Accounts Automation workflow. The diagram below illus
    * A failing account or OU can be caused by a variety of reasons. It is recommended to start by reviewing the error codes and logs, or to work with AWS Support if additional assistance is required.
    * Once the issue has been resolved, the automation can be resumed by manually updating one account or OU, or by updating the value for the `AutomationTargetAccountId` or `AutomationTargetOrganizationalUnitId` parameter.
 
+7. I have failed OUs and I am still working on remediation. Can I intentionally skip OUs/Accounts? <a id="faqs-7"></a>
+
+   * Yes. Please refer to **[List Of OUs To Skip](#ou-parameters-6)** to exclude specific OUs from the automation.
+   * You can also use **[List Of Accounts To Skip](#accounts-parameters-6)** to exclude individual accounts as needed.
+   
 ---
 
 ## Cleanup
@@ -507,6 +529,8 @@ Let’s take a look at the Accounts Automation workflow. The diagram below illus
 ## Revisions
 
 - 2026-04-15 - Initial release
+- 2026-05-1  - Mitigate IAM Propagation Race in Portfolio Access Setup 
+- 2026-05-6  - V2 supporting OU/Accounts skip
 
 ## Notices
 

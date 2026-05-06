@@ -36,6 +36,13 @@ Parameters:
     ConstraintDescription: Must be empty or a valid Organizations OU ID such as ou-ab12-12345678.
     Description: >
       If set, the stack triggers the Lambda function to reset the enabled baseline for that OU and tag it accordingly. This allows the lifecycle events to continue the automation. If not set user will have to re-register OU manually outside of the stack to trigger automation.
+  OUsToSkip:
+    Type: String
+    Default: ''
+    AllowedPattern: '^\s*$|^\s*ou-[a-z0-9]{4,32}-[a-z0-9]{8,32}(\s*,\s*ou-[a-z0-9]{4,32}-[a-z0-9]{8,32})*\s*$'
+    ConstraintDescription: Must be empty or a comma-separated list of valid Organizations OU IDs, such as ou-ab12-12345678,ou-ab12-87654321.
+    Description: List Of OUs To Skip
+      
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -54,6 +61,7 @@ Metadata:
           default: "Optional parameters"
         Parameters:
           - AutomationTargetOrganizationalUnitId
+          - OUsToSkip
     ParameterLabels:
       EnableEventRule:
         default: Activate Or Deactivate The EventBridge Rule
@@ -67,6 +75,8 @@ Metadata:
         default: Auto-update incompatible baseline
       AutomationTargetOrganizationalUnitId:
         default: Organizational Unit ID to reset first
+      OUsToSkip:
+        default: comma-separated list of OU IDs that the automation must completely ignore, this list is skipped until removed from this parameter.
 
 Conditions:
   HasAutomationTargetOrganizationalUnitId: !Not
@@ -211,6 +221,7 @@ Resources:
           TAG_COMPLETED: !Ref TagCompletedKey
           AUTO_UPDATE_BASELINE: !Ref AutoUpdateBaseLine
           AUTOMATION_TARGET_ORGANIZATIONAL_UNIT_ID: !Ref AutomationTargetOrganizationalUnitId
+          OUS_TO_SKIP: !Ref OUsToSkip
       Code:
         ZipFile: |
           import json
@@ -232,6 +243,7 @@ Resources:
           AUTO_UPDATE_BASELINE = (os.environ.get("AUTO_UPDATE_BASELINE", "false").strip().lower() == "true")
           CT_HOME_REGION = os.environ.get("AWS_REGION")
           TARGET_OU_ID = (os.environ.get("AUTOMATION_TARGET_ORGANIZATIONAL_UNIT_ID") or "").strip()
+          OUS_TO_SKIP_RAW = os.environ.get("OUS_TO_SKIP", "")
 
           CFG = Config(
               retries={"max_attempts": 10, "mode": "adaptive"},
@@ -241,6 +253,26 @@ Resources:
 
           OU_ID_RE = re.compile(r"^ou-[a-z0-9]{4,32}-[a-z0-9]{8,32}$")
           OU_ARN_RE = re.compile(r":ou/o-[a-z0-9]{10,32}/(ou-[a-z0-9]{4,32}-[a-z0-9]{8,32})$")
+
+
+          def _parse_ous_to_skip(raw):
+              out = set()
+              invalid = []
+              for item in (raw or "").split(","):
+                  ou_id = item.strip()
+                  if not ou_id:
+                      continue
+                  if not OU_ID_RE.match(ou_id):
+                      invalid.append(ou_id)
+                  else:
+                      out.add(ou_id)
+
+              if invalid:
+                  raise ValueError(f"Invalid OUsToSkip value(s): {', '.join(invalid)}. Expected comma-separated OU IDs.")
+              return out
+
+
+          OUS_TO_SKIP = _parse_ous_to_skip(OUS_TO_SKIP_RAW)
 
           _CACHE = {
               "mgmt": None,
@@ -866,6 +898,10 @@ Resources:
               if not OU_ID_RE.match(ou_id or ""):
                   return {"status": "invalid-ou-id", "ou_id": ou_id}
 
+              if ou_id in OUS_TO_SKIP:
+                  log.info("Skipping OU %s because it is configured in OUsToSkip", ou_id)
+                  return {"status": "skip-configured-ou", "ou_id": ou_id}
+
               if _is_root_ou(org, ou_id):
                   return {"status": "skip-root", "ou_id": ou_id}
 
@@ -971,6 +1007,10 @@ Resources:
               total = len(ordered)
 
               for index, ou_id in enumerate(ordered, start=1):
+                  if ou_id in OUS_TO_SKIP:
+                      log.info("Skipping OU %s at position %d/%d because it is configured in OUsToSkip", ou_id, index, total)
+                      continue
+
                   if core_ou and ou_id == core_ou:
                       continue
 
@@ -1051,7 +1091,10 @@ Resources:
                   return {"status": "ignored-non-success", "eventName": event_name, "state": state}
 
               if completed_ou:
-                  _tag_ou_if_exists(org, completed_ou, TAG_COMPLETED, completed_ts)
+                  if completed_ou in OUS_TO_SKIP:
+                      log.info("Ignoring completion tag for skipped OU %s because it is configured in OUsToSkip", completed_ou)
+                  else:
+                      _tag_ou_if_exists(org, completed_ou, TAG_COMPLETED, completed_ts)
 
               next_ou = _next_candidate_ou(org, ct)
               if not next_ou:
@@ -1110,6 +1153,7 @@ Resources:
     Properties:
       ServiceToken: !GetAtt OUBaselineAutomationFunction.Arn
       AutomationTargetOrganizationalUnitId: !Ref AutomationTargetOrganizationalUnitId
+      OUsToSkip: !Ref OUsToSkip
 
   StartAutomationCustomResource:
     Condition: HasTargetAndNoAutoAdd
@@ -1120,6 +1164,7 @@ Resources:
     Properties:
       ServiceToken: !GetAtt OUBaselineAutomationFunction.Arn
       AutomationTargetOrganizationalUnitId: !Ref AutomationTargetOrganizationalUnitId
+      OUsToSkip: !Ref OUsToSkip
 
   RegisterOrganizationalUnitRule:
     Type: AWS::Events::Rule
