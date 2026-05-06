@@ -529,6 +529,8 @@ Let’s take a look at the Accounts Automation workflow. The diagram below illus
 ## Revisions
 
 - 2026-04-15 - Initial release
+- 2026-05-1  - Mitigate IAM Propagation Race in Portfolio Access Setup 
+- 2026-05-6  - V2 supporting OU/Accounts skip
 
 ## Notices
 
