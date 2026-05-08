@@ -1,0 +1,815 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  AWS Control Tower Account Re-registeration automation V3.0.
+  ClosedAccountSentinel Implemented to scan the organization and locate suspended accounts still maanged by control tower, for all details, please refer to https://github.com/aws-samples/sample-ControlTower-Organization-ReRegistration.
+
+Parameters:
+  ExistingBucket:
+    Type: String
+    Description: Existing S3 bucket to store CSV reports.
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    ConstraintDescription: Must be a valid And Existing S3 Bucket Name.
+  ScanVersion:
+    Type: String
+    Default: v1
+    Description: Chaning Value Will Restul In A New Scan.
+    AllowedPattern: '^[A-Za-z0-9._-]{1,64}$'
+    ConstraintDescription: Use only letters, numbers, periods, underscores, or hyphens.
+  Mode:
+    Type: String
+    Default: Scanning Mode
+    Description: Choose whether to scan for findings or clean up Account Factory Service Catalog provisioned products from a CSV.
+    AllowedValues:
+      - Scanning Mode
+      - SC Clean up Mode
+  CleanupCsvS3Uri:
+    Type: String
+    Default: ''
+    Description: Required only for SC Clean up Mode. Provide an HTTPS S3 object URL for a CSV with an AccountId column.
+    AllowedPattern: '^$|^https://([a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\.s3[.-][A-Za-z0-9-]+\.[A-Za-z0-9.-]+|s3[.-][A-Za-z0-9-]+\.[A-Za-z0-9.-]+)/.+\.csv$'
+    ConstraintDescription: Must be empty, or a valid HTTPS S3 object URL ending in .csv.
+
+Rules:
+  CleanupCsvRequiredForSCCleanupMode:
+    RuleCondition: !Equals [!Ref Mode, 'SC Clean up Mode']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CleanupCsvS3Uri, '']]
+        AssertDescription: CleanupCsvS3Uri must be provided when Mode is SC Clean up Mode.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Automation configuration
+        Parameters:
+          - ExistingBucket
+          - ScanVersion
+          - Mode
+          - CleanupCsvS3Uri
+    ParameterLabels:
+      ExistingBucket:
+        default: Existing bucket
+      ScanVersion:
+        default: Scan version
+      Mode:
+        default: Mode
+      CleanupCsvS3Uri:
+        default: Cleanup CSV S3 object URL
+
+Resources:
+  CentralizedAutomationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/controltower/${AWS::StackName}-suspended-baseline-engine
+      RetentionInDays: 30
+
+  EngineFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-cas-eng
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: EngineFunctionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CentralizedLogging
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CentralizedAutomationLogGroup}:*
+              - Sid: ReportBucketAccess
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ExistingBucket}/*
+              - Sid: ReportBucketList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ExistingBucket}
+              - Sid: OrganizationsRead
+                Effect: Allow
+                Action:
+                  - organizations:DescribeAccount
+                  - organizations:DescribeOrganization
+                  - organizations:DescribeOrganizationalUnit
+                  - organizations:ListAccounts
+                  - organizations:ListParents
+                Resource: '*'
+              - Sid: ControlTowerBaselineRead
+                Effect: Allow
+                Action:
+                  - controltower:ListBaselines
+                  - controltower:ListEnabledBaselines
+                Resource: '*'
+              - Sid: ServiceCatalogReadAndTerminate
+                Effect: Allow
+                Action:
+                  - servicecatalog:SearchProvisionedProducts
+                  - servicecatalog:GetProvisionedProductOutputs
+                  - servicecatalog:DescribeRecord
+                  - servicecatalog:TerminateProvisionedProduct
+                Resource: '*'
+              - Sid: CloudFormationStackSetRead
+                Effect: Allow
+                Action:
+                  - cloudformation:ListStackSets
+                  - cloudformation:ListStackInstances
+                Resource: '*'
+              - Sid: CloudTrailLookup
+                Effect: Allow
+                Action: cloudtrail:LookupEvents
+                Resource: '*'
+
+  EngineFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-ct-suspended-baseline-engine
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt EngineFunctionRole.Arn
+      Timeout: 900
+      MemorySize: 1024
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref CentralizedAutomationLogGroup
+      Environment:
+        Variables:
+          AWS_PARTITION_NAME: !Ref AWS::Partition
+          AWS_URL_SUFFIX: !Ref AWS::URLSuffix
+          ACCOUNT_PAGE_CALLS_PER_INVOCATION: '5'
+          BASELINE_ACCOUNT_BATCH_SIZE: '5'
+          SERVICE_CATALOG_PAGE_SIZE: '10'
+          SERVICE_CATALOG_PAGES_PER_INVOCATION: '2'
+          STACKSET_LIST_PAGES_PER_INVOCATION: '3'
+          STACKSET_INSTANCE_CALLS_PER_INVOCATION: '10'
+          STACKSET_INSTANCE_PAGE_SIZE: '20'
+          CLEANUP_ACCOUNT_BATCH_SIZE: '5'
+      Code:
+        ZipFile: |
+          import csv, io, json, logging, os, re
+          from datetime import datetime, timedelta, timezone
+          from urllib.parse import urlparse, unquote
+          import boto3
+          from botocore.config import Config
+          from botocore.exceptions import ClientError
+
+          log = logging.getLogger(); log.setLevel(logging.INFO)
+          REGION = os.environ.get('AWS_REGION')
+          PARTITION = os.environ.get('AWS_PARTITION_NAME', 'aws')
+          URL_SUFFIX = os.environ.get('AWS_URL_SUFFIX', 'amazonaws.com')
+          CFG = Config(retries={'max_attempts': 10, 'mode': 'adaptive'}, connect_timeout=10, read_timeout=120)
+          ACCOUNT_CALLS = int(os.environ.get('ACCOUNT_PAGE_CALLS_PER_INVOCATION', '5'))
+          BASELINE_BATCH = min(5, int(os.environ.get('BASELINE_ACCOUNT_BATCH_SIZE', '5')))
+          SC_PAGE_SIZE = int(os.environ.get('SERVICE_CATALOG_PAGE_SIZE', '10'))
+          SC_PAGES = int(os.environ.get('SERVICE_CATALOG_PAGES_PER_INVOCATION', '2'))
+          SS_LIST_PAGES = int(os.environ.get('STACKSET_LIST_PAGES_PER_INVOCATION', '3'))
+          SSI_CALLS = int(os.environ.get('STACKSET_INSTANCE_CALLS_PER_INVOCATION', '10'))
+          SSI_PAGE_SIZE = int(os.environ.get('STACKSET_INSTANCE_PAGE_SIZE', '20'))
+          CLEANUP_BATCH = int(os.environ.get('CLEANUP_ACCOUNT_BATCH_SIZE', '5'))
+          AID_RE = re.compile(r'^\d{12}$')
+
+          s3 = boto3.client('s3', config=CFG)
+          org = boto3.client('organizations', config=CFG)
+          ct = boto3.client('controltower', region_name=REGION, config=CFG)
+          sc = boto3.client('servicecatalog', region_name=REGION, config=CFG)
+          cfn = boto3.client('cloudformation', region_name=REGION, config=CFG)
+          trail = boto3.client('cloudtrail', region_name=REGION, config=CFG)
+          sts = boto3.client('sts', config=CFG)
+
+          def lambda_handler(event, context):
+              log.info('Event: %s', json.dumps(event, default=str))
+              if event.get('action') == 'init':
+                  return init(event)
+              if event.get('action') == 'process':
+                  return process(event)
+              raise ValueError('Unsupported action: %s' % event.get('action'))
+
+          def init(e):
+              stack = safe_name(e.get('stackName') or 'stack')
+              ts = e.get('timestamp') or datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+              prefix = f'{stack}/{ts}/'
+              state = {
+                  'bucket': e['bucket'], 'scanVersion': e['scanVersion'], 'mode': e.get('mode', 'Scanning Mode'),
+                  'cleanupCsvS3Uri': e.get('cleanupCsvS3Uri', ''), 'stackName': stack, 'timestamp': ts,
+                  'prefix': prefix, 'phase': 'cleanup_load' if e.get('mode') == 'SC Clean up Mode' else 'accounts',
+                  'accounts': {}, 'accountsToken': None, 'cloudTrailToken': None, 'baselineIndex': 0,
+                  'serviceCatalogToken': None, 'serviceCatalogComplete': False, 'serviceCatalogError': '', 'linkedProducts': {},
+                  'stackSetCallAs': ['SELF'], 'stackSetCallAsIndex': 0, 'stackSetToken': None,
+                  'stackSets': [], 'stackSetListErrors': [], 'stackSetIndex': 0, 'stackSetAccountIndex': 0,
+                  'stackSetInstanceToken': None, 'stackInstances': [], 'cleanupRows': [], 'cleanupIndex': 0,
+                  'cleanupTerminateIndex': 0, 'cleanupResults': [], 'done': False
+              }
+              key = f'{prefix}work.json'; save(e['bucket'], key, state)
+              return {'bucket': e['bucket'], 'workKey': key, 'done': False, 'phase': state['phase']}
+
+          def safe_name(v):
+              return re.sub(r'[^A-Za-z0-9_.\-/]', '-', str(v)).strip('/') or 'stack'
+
+          def s3_object_url(bucket, key):
+              return f"https://{bucket}.s3.{REGION}.{URL_SUFFIX}/{key}"
+
+          def process(e):
+              state = load(e['bucket'], e['workKey']); phase = state.get('phase')
+              {'accounts': accounts, 'cloudtrail': cloudtrail, 'baselines': baselines, 'service_catalog': service_catalog,
+               'stacksets_list': stacksets_list, 'stacksets_instances': stacksets_instances, 'reports': scan_reports,
+               'cleanup_load': cleanup_load, 'cleanup_verify': cleanup_verify, 'cleanup_service_catalog': service_catalog,
+               'cleanup_terminate': cleanup_terminate, 'cleanup_report': cleanup_report}[phase](state)
+              save(e['bucket'], e['workKey'], state)
+              return {'bucket': e['bucket'], 'workKey': e['workKey'], 'done': bool(state.get('done')), 'phase': state.get('phase')}
+
+          def load(bucket, key):
+              return json.loads(s3.get_object(Bucket=bucket, Key=key)['Body'].read().decode())
+          def save(bucket, key, state):
+              s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(state, indent=2, default=str).encode(), ContentType='application/json')
+
+          def accounts(state):
+              token = state.get('accountsToken'); calls = 0
+              while calls < ACCOUNT_CALLS:
+                  kw = {'MaxResults': 20}
+                  if token: kw['NextToken'] = token
+                  resp = org.list_accounts(**kw); calls += 1
+                  for a in resp.get('Accounts', []) or []:
+                      st = (a.get('State') or '').upper(); status = (a.get('Status') or '').upper()
+                      if st in ('SUSPENDED', 'CLOSED') or status == 'SUSPENDED':
+                          item = {'AccountId': a.get('Id',''), 'AccountName': a.get('Name',''), 'AccountEmail': a.get('Email',''),
+                                  'AccountState': st, 'AccountStatus': status, 'JoinedTimestamp': str(a.get('JoinedTimestamp','')),
+                                  'SuspendedSince': 'Not found in CloudTrail Event History for the last 90 days', 'SuspendedSinceSource': 'not-found'}
+                          item.update(parent(a.get('Id',''))); state['accounts'][item['AccountId']] = item
+                  token = resp.get('NextToken'); state['accountsToken'] = token
+                  if not token:
+                      state['phase'] = 'cloudtrail'; return
+
+          def parent(aid):
+              out = {'CurrentOU': '', 'CurrentOUId': '', 'CurrentOUArn': '', 'OUError': ''}
+              try:
+                  parents = org.list_parents(ChildId=aid).get('Parents', []) or []
+                  if not parents:
+                      out['OUError'] = 'No parent returned by Organizations ListParents'; return out
+                  p = parents[0]; out['CurrentOUId'] = p.get('Id','')
+                  if p.get('Type') == 'ORGANIZATIONAL_UNIT':
+                      try:
+                          ou = org.describe_organizational_unit(OrganizationalUnitId=p.get('Id','')).get('OrganizationalUnit', {})
+                          out['CurrentOU'] = ou.get('Name',''); out['CurrentOUArn'] = ou.get('Arn','')
+                      except Exception as ex:
+                          out['CurrentOU'] = p.get('Id',''); out['OUError'] = str(ex)
+                  else:
+                      out['CurrentOU'] = f"ROOT ({p.get('Id','')})"
+              except Exception as ex:
+                  out['OUError'] = str(ex)
+              return out
+
+          def cloudtrail(state):
+              if not state.get('accounts'):
+                  state['phase'] = 'baselines'; return
+              start = datetime.now(timezone.utc) - timedelta(days=90); end = datetime.now(timezone.utc)
+              token = state.get('cloudTrailToken'); calls = 0
+              while calls < ACCOUNT_CALLS:
+                  kw = {'LookupAttributes': [{'AttributeKey': 'EventName', 'AttributeValue': 'CloseAccount'}], 'StartTime': start, 'EndTime': end, 'MaxResults': 50}
+                  if token: kw['NextToken'] = token
+                  try: resp = trail.lookup_events(**kw)
+                  except Exception as ex:
+                      for a in state['accounts'].values(): a['SuspendedSinceSource'] = 'cloudtrail-lookup-error'; a['SuspendedSinceError'] = str(ex)
+                      state['phase'] = 'baselines'; return
+                  calls += 1
+                  for ev in resp.get('Events', []) or []:
+                      aid = event_account(ev)
+                      if aid in state['accounts']:
+                          t = ev.get('EventTime'); iso = t.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') if hasattr(t, 'astimezone') else str(t)
+                          if state['accounts'][aid].get('SuspendedSince','').startswith('Not found') or iso < state['accounts'][aid].get('SuspendedSince',''):
+                              state['accounts'][aid]['SuspendedSince'] = iso; state['accounts'][aid]['SuspendedSinceSource'] = 'CloudTrail CloseAccount'
+                  token = resp.get('NextToken'); state['cloudTrailToken'] = token
+                  if not token:
+                      state['phase'] = 'baselines'; return
+
+          def event_account(ev):
+              try: data = json.loads(ev.get('CloudTrailEvent') or '{}')
+              except Exception: data = {}
+              vals = [(data.get('requestParameters') or {}).get('accountId'), (data.get('requestParameters') or {}).get('AccountId')]
+              vals += [r.get('ResourceName') for r in ev.get('Resources', []) or []]
+              for v in vals:
+                  if v and AID_RE.match(str(v)): return str(v)
+              return ''
+
+          def org_info(state):
+              if not state.get('orgInfo') or not state.get('orgInfo', {}).get('ManagementAccountId'):
+                  i = org.describe_organization().get('Organization', {})
+                  management_account_id = i.get('ManagementAccountId') or i.get('MasterAccountId') or ''
+                  if not management_account_id:
+                      try:
+                          management_account_id = sts.get_caller_identity().get('Account', '')
+                      except Exception:
+                          management_account_id = ''
+                  state['orgInfo'] = {'Id': i.get('Id',''), 'ManagementAccountId': management_account_id}
+              return state['orgInfo']
+          def account_arn(info, aid):
+              management_account_id = info.get('ManagementAccountId') or ''
+              org_id = info.get('Id') or ''
+              if not management_account_id or not org_id:
+                  raise ValueError(f"Unable to build Organizations account ARN. OrgId='{org_id}', ManagementAccountId='{management_account_id}'")
+              return f"arn:{PARTITION}:organizations::{management_account_id}:account/{org_id}/{aid}"
+
+          def baseline_arn(state):
+              if state.get('AWSControlTowerBaselineArn') is not None: return state.get('AWSControlTowerBaselineArn')
+              found = ''; token = None
+              while True:
+                  kw = {}
+                  if token: kw['nextToken'] = token
+                  resp = ct.list_baselines(**kw)
+                  for b in resp.get('baselines', []) or []:
+                      if b.get('name') == 'AWSControlTowerBaseline': found = b.get('arn',''); break
+                  if found: break
+                  token = resp.get('nextToken')
+                  if not token: break
+              state['AWSControlTowerBaselineArn'] = found; return found
+
+          def baselines(state):
+              aids = list((state.get('accounts') or {}).keys())
+              if not aids: state['phase'] = 'service_catalog'; return
+              info = org_info(state); b_arn = baseline_arn(state); idx = int(state.get('baselineIndex', 0)); checked = 0
+              while idx < len(aids) and checked < BASELINE_BATCH:
+                  aid = aids[idx]; target = account_arn(info, aid); token = None; found = []
+                  acct = state['accounts'][aid]
+                  acct['ExpectedAccountArn'] = target
+                  acct['AWSControlTowerBaselineArnResolved'] = b_arn or ''
+                  try:
+                      while True:
+                          kw = {'filter': {'targetIdentifiers': [target]}, 'includeChildren': True, 'maxResults': 100}
+                          if token: kw['nextToken'] = token
+                          resp = ct.list_enabled_baselines(**kw)
+                          for s in resp.get('enabledBaselines', []) or []:
+                              target_id = s.get('targetIdentifier','')
+                              if target_id == target or target_id.endswith('/' + aid):
+                                  found.append(s)
+                          token = resp.get('nextToken')
+                          if not token: break
+                  except Exception as ex:
+                      acct['ControlTowerBaselineEnabled'] = 'ERROR'; acct['BaselineLookupError'] = str(ex)
+                      idx += 1; state['baselineIndex'] = idx; checked += 1; continue
+                  acct['BaselineRecordsFound'] = str(len(found))
+                  match = None; match_rule = ''
+                  if b_arn:
+                      for s in found:
+                          if s.get('baselineIdentifier') == b_arn:
+                              match = s; match_rule = 'AWSControlTowerBaselineArn'; break
+                  if not match and found:
+                      match = found[0]; match_rule = 'AnyEnabledBaselineForExactAccountTarget'
+                  if match:
+                      acct['ControlTowerBaselineEnabled'] = 'true'; acct['BaselineMatchRule'] = match_rule
+                      acct['EnabledBaselineArn'] = match.get('arn',''); acct['BaselineIdentifier'] = match.get('baselineIdentifier','')
+                      acct['BaselineVersion'] = match.get('baselineVersion',''); acct['BaselineParentIdentifier'] = match.get('parentIdentifier','')
+                      acct['BaselineStatus'] = (match.get('statusSummary') or {}).get('status','')
+                      acct['BaselineDriftStatus'] = (((match.get('driftStatusSummary') or {}).get('types') or {}).get('inheritance') or {}).get('status','')
+                  else:
+                      acct['ControlTowerBaselineEnabled'] = 'false'; acct['BaselineMatchRule'] = 'NoEnabledBaselineForExactAccountTarget'
+                  idx += 1; state['baselineIndex'] = idx; checked += 1
+              if idx >= len(aids): state['phase'] = 'service_catalog'
+
+          def eligible_ids(state):
+              return {aid for aid, a in (state.get('accounts') or {}).items() if a.get('ControlTowerBaselineEnabled') == 'true'}
+
+          def service_catalog(state):
+              targets = eligible_ids(state) if state.get('mode') != 'SC Clean up Mode' else {r['AccountId'] for r in state.get('cleanupRows', []) if r.get('SuspendedVerified') == 'true' and r.get('BaselineVerified') == 'true'}
+              if not targets:
+                  state['phase'] = 'stacksets_list' if state.get('mode') != 'SC Clean up Mode' else 'cleanup_terminate'; return
+              token = state.get('serviceCatalogToken'); pages = 0
+              while pages < SC_PAGES:
+                  kw = {'AccessLevelFilter': {'Key': 'Account', 'Value': 'self'}, 'PageSize': SC_PAGE_SIZE}
+                  if token: kw['PageToken'] = token
+                  try: resp = sc.search_provisioned_products(**kw)
+                  except Exception as ex:
+                      state['serviceCatalogError'] = str(ex); state['phase'] = 'stacksets_list' if state.get('mode') != 'SC Clean up Mode' else 'cleanup_terminate'; return
+                  pages += 1
+                  for pp in resp.get('ProvisionedProducts', []) or []:
+                      aid = pp_account_id(pp)
+                      if aid in targets:
+                          state['linkedProducts'][aid] = {'ProvisionedProductId': pp.get('Id',''), 'ProvisionedProductName': pp.get('Name',''), 'ProvisionedProductStatus': pp.get('Status',''), 'ProvisionedProductArn': pp.get('Arn','')}
+                  token = resp.get('NextPageToken'); state['serviceCatalogToken'] = token
+                  if not token:
+                      state['serviceCatalogComplete'] = True; state['phase'] = 'stacksets_list' if state.get('mode') != 'SC Clean up Mode' else 'cleanup_terminate'; return
+
+          def pp_account_id(pp):
+              pid = pp.get('Id')
+              if not pid: return ''
+              try:
+                  token = None
+                  while True:
+                      kw = {'ProvisionedProductId': pid, 'OutputKeys': ['AccountId'], 'PageSize': 20}
+                      if token: kw['PageToken'] = token
+                      resp = sc.get_provisioned_product_outputs(**kw)
+                      for o in resp.get('Outputs', []) or []:
+                          if o.get('OutputKey') == 'AccountId' and AID_RE.match(str(o.get('OutputValue',''))): return str(o.get('OutputValue'))
+                      token = resp.get('NextPageToken')
+                      if not token: break
+              except Exception: pass
+              rid = pp.get('LastRecordId')
+              if not rid: return ''
+              try:
+                  token = None
+                  while True:
+                      kw = {'Id': rid, 'PageSize': 20}
+                      if token: kw['PageToken'] = token
+                      resp = sc.describe_record(**kw)
+                      for o in resp.get('RecordOutputs', []) or []:
+                          if o.get('OutputKey') == 'AccountId' and AID_RE.match(str(o.get('OutputValue',''))): return str(o.get('OutputValue'))
+                      token = resp.get('NextPageToken')
+                      if not token: break
+              except Exception: return ''
+              return ''
+
+          def stacksets_list(state):
+              call_as_vals = state.get('stackSetCallAs') or ['SELF']; i = int(state.get('stackSetCallAsIndex', 0)); pages = 0
+              seen = {(s.get('StackSetName'), s.get('CallAs')) for s in state.get('stackSets', [])}
+              while i < len(call_as_vals) and pages < SS_LIST_PAGES:
+                  call_as = call_as_vals[i]; token = state.get('stackSetToken')
+                  kw = {'Status': 'ACTIVE', 'MaxResults': 20, 'CallAs': call_as}
+                  if token: kw['NextToken'] = token
+                  try: resp = cfn.list_stack_sets(**kw)
+                  except ClientError as ex:
+                      state['stackSetListErrors'].append({'CallAs': call_as, 'Error': str(ex)}); i += 1; state['stackSetCallAsIndex'] = i; state['stackSetToken'] = None; continue
+                  pages += 1
+                  for ss in resp.get('Summaries', []) or []:
+                      name = ss.get('StackSetName',''); desc = ss.get('Description','') or ''; h = f'{name} {desc}'.lower()
+                      if 'controltower' in h or 'control tower' in h or name.startswith('AWSControlTower'):
+                          k = (name, call_as)
+                          if k not in seen:
+                              seen.add(k); state['stackSets'].append({'StackSetName': name, 'StackSetId': ss.get('StackSetId',''), 'CallAs': call_as, 'PermissionModel': ss.get('PermissionModel','')})
+                  token = resp.get('NextToken'); state['stackSetToken'] = token
+                  if not token: i += 1; state['stackSetCallAsIndex'] = i
+              if i >= len(call_as_vals): state['phase'] = 'stacksets_instances'
+
+          def stacksets_instances(state):
+              stacksets = state.get('stackSets', []); aids = sorted(eligible_ids(state))
+              if not stacksets or not aids: state['phase'] = 'reports'; return
+              si = int(state.get('stackSetIndex', 0)); ai = int(state.get('stackSetAccountIndex', 0)); token = state.get('stackSetInstanceToken'); calls = 0
+              while si < len(stacksets) and calls < SSI_CALLS:
+                  ss = stacksets[si]; aid = aids[ai]
+                  kw = {'StackSetName': ss['StackSetName'], 'StackInstanceAccount': aid, 'MaxResults': SSI_PAGE_SIZE, 'CallAs': ss.get('CallAs','SELF')}
+                  if token: kw['NextToken'] = token
+                  try: resp = cfn.list_stack_instances(**kw)
+                  except ClientError as ex:
+                      state['stackInstances'].append({'StackSetName': ss.get('StackSetName',''), 'StackSetId': ss.get('StackSetId',''), 'CallAs': ss.get('CallAs',''), 'AccountId': aid, 'Region': '', 'StackInstanceStatus': 'ERROR', 'StackInstanceStatusReason': str(ex)})
+                      token = None; ai += 1
+                  else:
+                      calls += 1
+                      for inst in resp.get('Summaries', []) or []:
+                          state['stackInstances'].append({'StackSetName': ss.get('StackSetName',''), 'StackSetId': ss.get('StackSetId',''), 'CallAs': ss.get('CallAs',''), 'AccountId': inst.get('Account', aid), 'Region': inst.get('Region',''), 'StackInstanceStatus': inst.get('Status',''), 'StackInstanceDetailedStatus': (inst.get('StackInstanceStatus') or {}).get('DetailedStatus',''), 'StackInstanceStatusReason': inst.get('StatusReason',''), 'OrganizationalUnitId': inst.get('OrganizationalUnitId','')})
+                      token = resp.get('NextToken')
+                      if token:
+                          state['stackSetInstanceToken'] = token; break
+                      ai += 1
+                  if ai >= len(aids): ai = 0; si += 1
+                  state['stackSetIndex'] = si; state['stackSetAccountIndex'] = ai; state['stackSetInstanceToken'] = token
+              if si >= len(stacksets): state['phase'] = 'reports'
+
+          def scan_reports(state):
+              ts = state['timestamp']; prefix = state['prefix']; full_key = f'{prefix}full-report-{ts}.csv'; clean_key = f'{prefix}clean-up-{ts}.csv'
+              put_csv(state['bucket'], full_key, full_rows(state), full_headers())
+              put_csv(state['bucket'], clean_key, clean_rows(state), ['StackSetName','AccountId','Regions'])
+              manifest = {'Mode': state['mode'], 'ScanVersion': state['scanVersion'], 'Timestamp': ts, 'FullReportUrl': s3_object_url(state['bucket'], full_key), 'CleanupCsvUrl': s3_object_url(state['bucket'], clean_key), 'SuspendedOrClosedAccountsScanned': len(state.get('accounts', {})), 'BaselineEnabledSuspendedAccounts': len(eligible_ids(state)), 'ControlTowerStackSetsScanned': len(state.get('stackSets', []))}
+              s3.put_object(Bucket=state['bucket'], Key=f'{prefix}manifest.json', Body=json.dumps(manifest, indent=2).encode(), ContentType='application/json')
+              state.update(manifest); state['phase'] = 'complete'; state['done'] = True
+
+          def full_headers():
+              return ['ScanVersion','ScanTimestamp','AccountId','AccountName','AccountEmail','AccountState','AccountStatus','CurrentOU','CurrentOUId','CurrentOUArn','OUError','SuspendedSince','SuspendedSinceSource','SuspendedSinceError','ControlTowerBaselineEnabled','BaselineLookupError','BaselineRecordsFound','BaselineMatchRule','ExpectedAccountArn','AWSControlTowerBaselineArnResolved','EnabledBaselineArn','BaselineIdentifier','BaselineVersion','BaselineParentIdentifier','BaselineStatus','BaselineDriftStatus','AccountFactoryProvisionedProductLinked','ProvisionedProductId','ProvisionedProductName','ProvisionedProductStatus','ServiceCatalogLookupError','StackSetName','StackSetId','StackSetCallAs','StackInstanceRegion','StackInstanceStatus','StackInstanceDetailedStatus','StackInstanceStatusReason','OrganizationalUnitId']
+
+          def full_rows(state):
+              rows = []; by_account = {}
+              for inst in state.get('stackInstances', []):
+                  if inst.get('StackInstanceStatus') == 'ERROR' or inst.get('Region'): by_account.setdefault(inst.get('AccountId'), []).append(inst)
+              for aid in sorted(eligible_ids(state)):
+                  acct = state['accounts'][aid]; pp = state.get('linkedProducts', {}).get(aid, {}); instances = by_account.get(aid) or [{}]
+                  for inst in instances:
+                      row = {'ScanVersion': state.get('scanVersion',''), 'ScanTimestamp': state.get('timestamp',''), 'AccountFactoryProvisionedProductLinked': 'true' if pp else 'false', 'ServiceCatalogLookupError': state.get('serviceCatalogError',''), 'ProvisionedProductId': pp.get('ProvisionedProductId',''), 'ProvisionedProductName': pp.get('ProvisionedProductName',''), 'ProvisionedProductStatus': pp.get('ProvisionedProductStatus',''), 'StackSetName': inst.get('StackSetName',''), 'StackSetId': inst.get('StackSetId',''), 'StackSetCallAs': inst.get('CallAs',''), 'StackInstanceRegion': inst.get('Region',''), 'StackInstanceStatus': inst.get('StackInstanceStatus',''), 'StackInstanceDetailedStatus': inst.get('StackInstanceDetailedStatus',''), 'StackInstanceStatusReason': inst.get('StackInstanceStatusReason',''), 'OrganizationalUnitId': inst.get('OrganizationalUnitId','')}
+                      row.update(acct); rows.append(row)
+              return rows
+
+          def clean_rows(state):
+              grouped = {}
+              for inst in state.get('stackInstances', []):
+                  aid = inst.get('AccountId',''); region = inst.get('Region',''); name = inst.get('StackSetName','')
+                  if aid in eligible_ids(state) and region and name: grouped.setdefault((name, aid), set()).add(region)
+              return [{'StackSetName': k[0], 'AccountId': k[1], 'Regions': ';'.join(sorted(v))} for k, v in sorted(grouped.items())]
+
+          def put_csv(bucket, key, rows, headers):
+              buf = io.StringIO(); w = csv.DictWriter(buf, fieldnames=headers, extrasaction='ignore'); w.writeheader()
+              for r in rows: w.writerow({h: r.get(h, '') for h in headers})
+              s3.put_object(Bucket=bucket, Key=key, Body=buf.getvalue().encode(), ContentType='text/csv')
+
+          def parse_s3_reference(ref):
+              ref = (ref or '').strip()
+              parsed = urlparse(ref)
+              if parsed.scheme != 'https' or not parsed.netloc or not parsed.path:
+                  raise ValueError('Cleanup CSV must be an HTTPS S3 object URL ending in .csv')
+              host = parsed.netloc.split(':', 1)[0]
+              path = unquote(parsed.path.lstrip('/'))
+              if '.s3.' in host:
+                  bucket = host.split('.s3.', 1)[0]
+                  key = path
+              elif '.s3-' in host:
+                  bucket = host.split('.s3-', 1)[0]
+                  key = path
+              elif host.startswith('s3.') or host.startswith('s3-'):
+                  parts = path.split('/', 1)
+                  if len(parts) != 2:
+                      raise ValueError('Path-style S3 URL must include both bucket and key')
+                  bucket, key = parts[0], parts[1]
+              else:
+                  raise ValueError('Cleanup CSV must be an HTTPS S3 object URL')
+              if not bucket or not key or not key.lower().endswith('.csv'):
+                  raise ValueError('Cleanup CSV must point to a .csv object')
+              return bucket, key
+
+          def cleanup_load(state):
+              b, k = parse_s3_reference(state.get('cleanupCsvS3Uri',''))
+              if b != state.get('bucket'):
+                  raise ValueError('Cleanup CSV must be stored in the ExistingBucket configured for this stack')
+              body = s3.get_object(Bucket=b, Key=k)['Body'].read().decode('utf-8-sig')
+              reader = csv.DictReader(io.StringIO(body)); cols = {c.lower().strip(): c for c in (reader.fieldnames or [])}
+              if 'accountid' not in cols: raise ValueError('Cleanup CSV must include an AccountId column. Both generated scanning CSVs, full-report and clean-up, are supported.')
+              seen = set(); rows = []
+              for r in reader:
+                  aid = str(r.get(cols['accountid'], '')).strip()
+                  if AID_RE.match(aid) and aid not in seen:
+                      seen.add(aid); rows.append({'AccountId': aid})
+              state['CleanupInputBucket'] = b; state['CleanupInputKey'] = k; state['CleanupInputUrl'] = s3_object_url(b, k); state['CleanupAccountsRead'] = len(rows)
+              state['cleanupRows'] = rows; state['phase'] = 'cleanup_verify'; state['cleanupIndex'] = 0
+
+          def cleanup_verify(state):
+              info = org_info(state); b_arn = baseline_arn(state); rows = state.get('cleanupRows', []); idx = int(state.get('cleanupIndex', 0)); n = 0
+              while idx < len(rows) and n < CLEANUP_BATCH:
+                  aid = rows[idx]; account_id = aid['AccountId']
+                  try:
+                      a = org.describe_account(AccountId=account_id).get('Account', {}); st = (a.get('State') or '').upper(); status = (a.get('Status') or '').upper()
+                      aid.update({'AccountName': a.get('Name',''), 'AccountState': st, 'AccountStatus': status, 'SuspendedVerified': 'true' if st in ('SUSPENDED','CLOSED') or status == 'SUSPENDED' else 'false'})
+                  except Exception as ex:
+                      aid.update({'SuspendedVerified': 'ERROR', 'VerifyError': str(ex)}); idx += 1; n += 1; continue
+                  try:
+                      target = account_arn(info, account_id); token = None; found = []
+                      aid.update({'ExpectedAccountArn': target, 'AWSControlTowerBaselineArnResolved': b_arn or ''})
+                      while True:
+                          kw = {'filter': {'targetIdentifiers': [target]}, 'includeChildren': True, 'maxResults': 100}
+                          if token: kw['nextToken'] = token
+                          resp = ct.list_enabled_baselines(**kw)
+                          for s in resp.get('enabledBaselines', []) or []:
+                              target_id = s.get('targetIdentifier','')
+                              if target_id == target or target_id.endswith('/' + account_id):
+                                  found.append(s)
+                          token = resp.get('nextToken')
+                          if not token: break
+                      match = None; match_rule = ''
+                      if b_arn:
+                          for s in found:
+                              if s.get('baselineIdentifier') == b_arn:
+                                  match = s; match_rule = 'AWSControlTowerBaselineArn'; break
+                      if not match and found:
+                          match = found[0]; match_rule = 'AnyEnabledBaselineForExactAccountTarget'
+                      aid.update({'BaselineVerified': 'true' if match else 'false', 'BaselineRecordsFound': str(len(found)), 'BaselineMatchRule': match_rule or 'NoEnabledBaselineForExactAccountTarget', 'EnabledBaselineArn': (match or {}).get('arn',''), 'BaselineIdentifier': (match or {}).get('baselineIdentifier',''), 'BaselineStatus': ((match or {}).get('statusSummary') or {}).get('status','')})
+                  except Exception as ex:
+                      aid.update({'BaselineVerified': 'ERROR', 'BaselineLookupError': str(ex)})
+                  idx += 1; n += 1
+              state['cleanupIndex'] = idx
+              if idx >= len(rows): state['phase'] = 'cleanup_service_catalog'; state['serviceCatalogToken'] = None
+
+          def cleanup_terminate(state):
+              rows = state.get('cleanupRows', []); idx = int(state.get('cleanupTerminateIndex', 0)); n = 0
+              while idx < len(rows) and n < CLEANUP_BATCH:
+                  r = rows[idx]; aid = r['AccountId']; pp = state.get('linkedProducts', {}).get(aid, {})
+                  result = {'AccountId': aid, 'AccountName': r.get('AccountName',''), 'AccountState': r.get('AccountState',''), 'AccountStatus': r.get('AccountStatus',''), 'SuspendedVerified': r.get('SuspendedVerified',''), 'BaselineVerified': r.get('BaselineVerified',''), 'BaselineRecordsFound': r.get('BaselineRecordsFound',''), 'BaselineMatchRule': r.get('BaselineMatchRule',''), 'ExpectedAccountArn': r.get('ExpectedAccountArn',''), 'AWSControlTowerBaselineArnResolved': r.get('AWSControlTowerBaselineArnResolved',''), 'BaselineStatus': r.get('BaselineStatus',''), 'BaselineIdentifier': r.get('BaselineIdentifier',''), 'EnabledBaselineArn': r.get('EnabledBaselineArn',''), 'ProvisionedProductId': pp.get('ProvisionedProductId',''), 'ProvisionedProductName': pp.get('ProvisionedProductName',''), 'ProvisionedProductStatus': pp.get('ProvisionedProductStatus','')}
+                  if r.get('SuspendedVerified') != 'true': result.update({'CleanupAction': 'SKIPPED_NOT_SUSPENDED', 'CleanupStatus': 'SKIPPED'})
+                  elif r.get('BaselineVerified') != 'true': result.update({'CleanupAction': 'SKIPPED_BASELINE_NOT_ENABLED', 'CleanupStatus': 'SKIPPED'})
+                  elif not pp.get('ProvisionedProductId'): result.update({'CleanupAction': 'SKIPPED_NO_PROVISIONED_PRODUCT', 'CleanupStatus': 'SKIPPED'})
+                  else:
+                      try:
+                          resp = sc.terminate_provisioned_product(ProvisionedProductId=pp['ProvisionedProductId'], TerminateToken=f"{state['timestamp']}-{aid}", IgnoreErrors=True, RetainPhysicalResources=True)
+                          rec = resp.get('RecordDetail', {}); result.update({'CleanupAction': 'TERMINATE_PROVISIONED_PRODUCT', 'CleanupStatus': rec.get('Status','STARTED'), 'RecordId': rec.get('RecordId','')})
+                      except Exception as ex:
+                          result.update({'CleanupAction': 'TERMINATE_PROVISIONED_PRODUCT', 'CleanupStatus': 'ERROR', 'CleanupError': str(ex)})
+                  state['cleanupResults'].append(result); idx += 1; n += 1
+              state['cleanupTerminateIndex'] = idx
+              if idx >= len(rows): state['phase'] = 'cleanup_report'
+
+          def cleanup_report(state):
+              ts = state['timestamp']; key = f"{state['prefix']}sc-cleanup-report-{ts}.csv"
+              headers = ['AccountId','AccountName','AccountState','AccountStatus','SuspendedVerified','BaselineVerified','BaselineRecordsFound','BaselineMatchRule','ExpectedAccountArn','AWSControlTowerBaselineArnResolved','BaselineStatus','BaselineIdentifier','EnabledBaselineArn','ProvisionedProductId','ProvisionedProductName','ProvisionedProductStatus','CleanupAction','CleanupStatus','RecordId','VerifyError','BaselineLookupError','CleanupError']
+              put_csv(state['bucket'], key, state.get('cleanupResults', []), headers)
+              manifest = {'Mode': state['mode'], 'ScanVersion': state['scanVersion'], 'Timestamp': ts, 'CleanupInputUrl': state.get('CleanupInputUrl',''), 'SCCleanupReportUrl': s3_object_url(state['bucket'], key), 'CleanupAccountsRead': len(state.get('cleanupRows', [])), 'ProvisionedProductsTerminateStarted': len([r for r in state.get('cleanupResults', []) if r.get('CleanupAction') == 'TERMINATE_PROVISIONED_PRODUCT' and r.get('CleanupStatus') != 'ERROR'])}
+              s3.put_object(Bucket=state['bucket'], Key=f"{state['prefix']}manifest.json", Body=json.dumps(manifest, indent=2).encode(), ContentType='application/json')
+              state.update(manifest); state['phase'] = 'complete'; state['done'] = True
+
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-cas-sfn
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: StateMachinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InvokeEngine
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt EngineFunction.Arn
+              - Sid: StepFunctionsLogging
+                Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: '*'
+
+  EngineStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub ${AWS::StackName}-ct-suspended-baseline-engine
+      RoleArn: !GetAtt StateMachineRole.Arn
+      LoggingConfiguration:
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CentralizedAutomationLogGroup}:*
+        IncludeExecutionData: false
+        Level: ALL
+      DefinitionString: !Sub |
+        {
+          "Comment": "Control Tower suspended baseline scan and Service Catalog cleanup. Work state is stored in S3.",
+          "StartAt": "Initialize",
+          "States": {
+            "Initialize": {
+              "Type": "Task",
+              "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${EngineFunction.Arn}",
+                "Payload": {
+                  "action": "init",
+                  "bucket.$": "$.Bucket",
+                  "scanVersion.$": "$.ScanVersion",
+                  "mode.$": "$.Mode",
+                  "cleanupCsvS3Uri.$": "$.CleanupCsvS3Uri",
+                  "stackName.$": "$.StackName",
+                  "timestamp.$": "$.Timestamp"
+                }
+              },
+              "OutputPath": "$.Payload",
+              "Next": "Process"
+            },
+            "Process": {
+              "Type": "Task",
+              "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${EngineFunction.Arn}",
+                "Payload": {
+                  "action": "process",
+                  "bucket.$": "$.bucket",
+                  "workKey.$": "$.workKey"
+                }
+              },
+              "OutputPath": "$.Payload",
+              "Next": "Complete?"
+            },
+            "Complete?": {
+              "Type": "Choice",
+              "Choices": [ { "Variable": "$.done", "BooleanEquals": true, "Next": "Done" } ],
+              "Default": "ThrottleWait"
+            },
+            "ThrottleWait": { "Type": "Wait", "Seconds": 2, "Next": "Process" },
+            "Done": { "Type": "Succeed" }
+          }
+        }
+
+  StarterFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-cas-start
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: StarterFunctionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CentralizedLogging
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CentralizedAutomationLogGroup}:*
+              - Sid: StartStateMachine
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref EngineStateMachine
+
+  StarterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-ct-suspended-baseline-starter
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt StarterFunctionRole.Arn
+      Timeout: 120
+      MemorySize: 256
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref CentralizedAutomationLogGroup
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref EngineStateMachine
+          EXISTING_BUCKET: !Ref ExistingBucket
+          AWS_URL_SUFFIX: !Ref AWS::URLSuffix
+          SCAN_VERSION: !Ref ScanVersion
+          MODE: !Ref Mode
+          CLEANUP_CSV_S3_URI: !Ref CleanupCsvS3Uri
+      Code:
+        ZipFile: |
+          import json, logging, os, urllib.request
+          from datetime import datetime, timezone
+          import boto3
+          from botocore.config import Config
+          log = logging.getLogger(); log.setLevel(logging.INFO)
+          sfn = boto3.client('stepfunctions', config=Config(retries={'max_attempts': 10, 'mode': 'adaptive'}))
+          REGION = os.environ.get('AWS_REGION')
+          URL_SUFFIX = os.environ.get('AWS_URL_SUFFIX', 'amazonaws.com')
+          def s3_object_url(bucket, key):
+              return f"https://{bucket}.s3.{REGION}.{URL_SUFFIX}/{key}"
+          def lambda_handler(event, context):
+              log.info('Event: %s', json.dumps(event, default=str))
+              physical_id = event.get('PhysicalResourceId') or 'ct-suspended-baseline-engine-' + event.get('StackId','stack').split('/')[-1]
+              try:
+                  if event.get('RequestType') == 'Delete':
+                      respond(event, context, 'SUCCESS', {'Message': 'Delete request received. No execution started.'}, physical_id); return
+                  ts = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+                  bucket = os.environ['EXISTING_BUCKET']; version = os.environ['SCAN_VERSION']; mode = os.environ['MODE']; csv_uri = os.environ.get('CLEANUP_CSV_S3_URI','')
+                  stack = event.get('StackId','stack').split('/')[1] if '/' in event.get('StackId','') else 'stack'
+                  prefix = f'{stack}/{ts}/'
+                  payload = {'Bucket': bucket, 'ScanVersion': version, 'Mode': mode, 'CleanupCsvS3Uri': csv_uri, 'StackName': stack, 'Timestamp': ts}
+                  resp = sfn.start_execution(stateMachineArn=os.environ['STATE_MACHINE_ARN'], input=json.dumps(payload))
+                  data = {'ExecutionArn': resp.get('executionArn',''), 'ReportPrefixUrl': s3_object_url(bucket, prefix), 'Timestamp': ts,
+                          'LatestScanFullReportCsvUrl': s3_object_url(bucket, f'{prefix}full-report-{ts}.csv') if mode == 'Scanning Mode' else 'Not generated for SC Clean up Mode',
+                          'LatestScanCleanupCsvUrl': s3_object_url(bucket, f'{prefix}clean-up-{ts}.csv') if mode == 'Scanning Mode' else 'Not generated for SC Clean up Mode',
+                          'LatestSCCleanupReportCsvUrl': s3_object_url(bucket, f'{prefix}sc-cleanup-report-{ts}.csv') if mode == 'SC Clean up Mode' else 'Not generated for Scanning Mode'}
+                  data['LatestGeneratedCsvFiles'] = ','.join([v for k,v in data.items() if k.startswith('Latest') and v.startswith('https://')])
+                  respond(event, context, 'SUCCESS', data, physical_id)
+              except Exception as e:
+                  log.exception('Failed to start execution'); respond(event, context, 'FAILED', {'Error': str(e)}, physical_id, reason=str(e))
+          def respond(event, context, status, data, physical_id, reason=None):
+              body = json.dumps({'Status': status, 'Reason': reason or 'See CloudWatch Logs: ' + context.log_stream_name, 'PhysicalResourceId': physical_id, 'StackId': event['StackId'], 'RequestId': event['RequestId'], 'LogicalResourceId': event['LogicalResourceId'], 'NoEcho': False, 'Data': data}).encode()
+              req = urllib.request.Request(event['ResponseURL'], data=body, method='PUT', headers={'content-type': '', 'content-length': str(len(body))})
+              with urllib.request.urlopen(req) as r: log.info('CloudFormation response status: %s', r.status)
+
+  StartAutomation:
+    Type: Custom::StartControlTowerSuspendedBaselineEngine
+    DependsOn:
+      - EngineStateMachine
+      - StarterFunction
+    Properties:
+      ServiceToken: !GetAtt StarterFunction.Arn
+      ServiceTimeout: 900
+      ExistingBucket: !Ref ExistingBucket
+      ScanVersion: !Ref ScanVersion
+      Mode: !Ref Mode
+      CleanupCsvS3Uri: !Ref CleanupCsvS3Uri
+      StartOnStackOperation: true
+
+Outputs:
+  CentralizedLogGroup:
+    Description: Single centralized CloudWatch Logs log group used by both Lambda functions and the state machine.
+    Value: !Ref CentralizedAutomationLogGroup
+  ReportPrefixUrl:
+    Description: HTTPS S3 prefix URL for this execution. Prefix starts with the CloudFormation stack name.
+    Value: !GetAtt StartAutomation.ReportPrefixUrl
+  LatestScanFullReportCsvUrl:
+    Description: Latest full report CSV HTTPS URL generated by Scanning Mode for this execution.
+    Value: !GetAtt StartAutomation.LatestScanFullReportCsvUrl
+  LatestScanCleanupCsvUrl:
+    Description: Latest clean-up CSV HTTPS URL generated by Scanning Mode for this execution.
+    Value: !GetAtt StartAutomation.LatestScanCleanupCsvUrl
+  LatestSCCleanupReportCsvUrl:
+    Description: Latest cleanup execution report CSV HTTPS URL generated by SC Clean up Mode for this execution.
+    Value: !GetAtt StartAutomation.LatestSCCleanupReportCsvUrl
