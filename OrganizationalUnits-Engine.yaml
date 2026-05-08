@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Control Tower OU baseline reset automation. Targets only Control Tower-managed OUs,
-  skips the core OU discovered from the landing zone manifest, skips ROOT, supports nested OUs. for all details, please refer to https://github.com/aws-samples/sample-ControlTower-Organization-ReRegistration
+  AWS Control Tower Account Re-registeration automation V3.0 OU-Engine.
+  Targets only Control Tower-managed OUs, skips the core OU discovered from the landing zone manifest, skips ROOT, supports nested OUs. for all details, please refer to https://github.com/aws-samples/sample-ControlTower-Organization-ReRegistration
 
 Parameters:
   EnableEventRule:
@@ -92,6 +92,7 @@ Resources:
   OUBaselineAutomationRole:
     Type: AWS::IAM::Role
     Properties:
+      RoleName: !Sub ${AWS::StackName}-ou-eng
       ManagedPolicyArns:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/AWSServiceCatalogEndUserFullAccess
       AssumeRolePolicyDocument:
@@ -1151,6 +1152,7 @@ Resources:
       - AllowCloudFormationInvokeStarter
       - RegisterOrganizationalUnitRule
     Properties:
+      ServiceTimeout: 900
       ServiceToken: !GetAtt OUBaselineAutomationFunction.Arn
       AutomationTargetOrganizationalUnitId: !Ref AutomationTargetOrganizationalUnitId
       OUsToSkip: !Ref OUsToSkip
@@ -1162,6 +1164,7 @@ Resources:
       - AllowCloudFormationInvokeStarter
       - RegisterOrganizationalUnitRule
     Properties:
+      ServiceTimeout: 900
       ServiceToken: !GetAtt OUBaselineAutomationFunction.Arn
       AutomationTargetOrganizationalUnitId: !Ref AutomationTargetOrganizationalUnitId
       OUsToSkip: !Ref OUsToSkip
@@ -1198,6 +1201,7 @@ Resources:
     Condition: AutoAddPortfolioAccessEnabled
     Type: AWS::IAM::Role
     Properties:
+      RoleName: !Sub ${AWS::StackName}-port-access
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -1242,7 +1246,7 @@ Resources:
                 Effect: Allow
                 Action:
                   - iam:GetRole
-                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-OUBaselineAutomationRole-*
+                Resource: !GetAtt OUBaselineAutomationRole.Arn
 
   PortfolioAccessLogGroup:
     Condition: AutoAddPortfolioAccessEnabled
@@ -1533,6 +1537,7 @@ Resources:
     DependsOn:
       - AllowCloudFormationInvokePortfolioAccess
     Properties:
+      ServiceTimeout: 900
       ServiceToken: !GetAtt PortfolioAccessFunction.Arn
       PrincipalArn: !GetAtt OUBaselineAutomationRole.Arn
       StartupDelaySeconds: 60
@@ -1541,6 +1546,7 @@ Resources:
   OrganizationalUnitsTagsCleanupRole:
     Type: AWS::IAM::Role
     Properties:
+      RoleName: !Sub ${AWS::StackName}-ou-clean
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:

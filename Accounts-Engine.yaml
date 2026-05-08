@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  AWS Control Tower Account Re-registeration automation. Targets only Control Tower-managed Accounts,
-  skips the core accounts discovered from the landing zone manifest, skips, for all details, please refer to https://github.com/aws-samples/sample-ControlTower-Organization-ReRegistration
+  AWS Control Tower Account Re-registeration automation V3.0.
+  Accounts-Engine Targets only Control Tower-managed Accounts, skips the core accounts discovered from the landing zone manifest, skips, for all details, please refer to https://github.com/aws-samples/sample-ControlTower-Organization-ReRegistration
 
 Parameters:
   EnableEventRule:
@@ -110,6 +110,7 @@ Resources:
   AccountsEngineRole:
     Type: AWS::IAM::Role
     Properties:
+      RoleName: !Sub ${AWS::StackName}-acct-eng
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -706,6 +707,7 @@ Resources:
   AccountsTagsCleanupRole:
     Type: AWS::IAM::Role
     Properties:
+      RoleName: !Sub ${AWS::StackName}-acct-clean
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -1389,6 +1391,7 @@ Resources:
       - AllowCloudFormationInvokeStarter
       - AccountsUpdateSucceededRule
     Properties:
+      ServiceTimeout: 900
       ServiceToken: !GetAtt AccountsStarterFunction.Arn
       TargetAccountId: !Ref AutomationTargetAccountId
       AccountsToSkip: !Ref AccountsToSkip
@@ -1399,6 +1402,7 @@ Resources:
     DependsOn:
       - AllowCloudFormationInvokeStarter
     Properties:
+      ServiceTimeout: 900
       ServiceToken: !GetAtt AccountsStarterFunction.Arn
       TargetAccountId: !Ref AutomationTargetAccountId
       AccountsToSkip: !Ref AccountsToSkip
@@ -1407,6 +1411,7 @@ Resources:
     Condition: AutoAddPortfolioAccessEnabled
     Type: AWS::IAM::Role
     Properties:
+      RoleName: !Sub ${AWS::StackName}-port-access
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -1448,7 +1453,7 @@ Resources:
                 Effect: Allow
                 Action:
                   - iam:GetRole
-                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-AccountsEngineRole-*
+                Resource: !GetAtt AccountsEngineRole.Arn
 
   PortfolioAccessFunction:
     Condition: AutoAddPortfolioAccessEnabled
