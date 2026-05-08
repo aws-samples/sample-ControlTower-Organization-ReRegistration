@@ -599,6 +599,7 @@ CloudFormation begins by deploying a set of mandatory resources.
 - 2026-04-15 - Initial release
 - 2026-05-1  - Mitigate IAM Propagation Race in Portfolio Access Setup 
 - 2026-05-6  - V2 supporting OU/Accounts skip
+- 2026-05-8  - V3 Closed Account ClosedAccountSentinel support
 
 ## Notices
 
