@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  AWS Control Tower Account Re-registeration automation V3.0.
+  AWS Control Tower Account Re-registeration automation V4.0.
   ClosedAccountSentinel Implemented to scan the organization and locate suspended accounts still maanged by control tower, for all details, please refer to https://github.com/aws-samples/sample-ControlTower-Organization-ReRegistration.
 
 Parameters:

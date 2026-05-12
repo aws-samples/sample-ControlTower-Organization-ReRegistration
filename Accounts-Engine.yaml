@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  AWS Control Tower Account Re-registeration automation V3.0.
+  AWS Control Tower Account Re-registeration automation V4.0.
   Accounts-Engine Targets only Control Tower-managed Accounts, skips the core accounts discovered from the landing zone manifest, skips, for all details, please refer to https://github.com/aws-samples/sample-ControlTower-Organization-ReRegistration
 
 Parameters:
@@ -40,6 +40,14 @@ Parameters:
     AllowedValues: ['true', 'false']
     Description: "If true, Stack will automatically associate the AccountsEngine Lambda role with the Account Factory portfolio to allow the UpdateProvisionedProduct API, if false, the user must manually associate the role."
 
+  IgnoreErrorsOfReRegistration:
+    Type: String
+    Default: 'No'
+    AllowedValues:
+      - 'Yes'
+      - 'No'
+    Description: "If set to Yes, the automation continues to the next eligible account when a Control Tower re-registration lifecycle event reports a failed state. If set to No, automation is paused if the update fails."
+
   AutomationTargetAccountId:
     Type: String
     Default: ''
@@ -58,6 +66,7 @@ Conditions:
   EventRuleEnabled: !Equals [!Ref EnableEventRule, 'true']
   HasAutomationTargetAccount: !Not [!Equals [!Ref AutomationTargetAccountId, '']]
   AutoAddPortfolioAccessEnabled: !Equals [!Ref AutoAddLambdaRoleToPortoflioAccess, 'true']
+  IgnoreErrorsOfReRegistrationEnabled: !Equals [!Ref IgnoreErrorsOfReRegistration, 'Yes']
   HasTargetAndAutoAdd: !And [!Condition HasAutomationTargetAccount, !Condition AutoAddPortfolioAccessEnabled]
   HasTargetAndNoAutoAdd: !And [!Condition HasAutomationTargetAccount, !Not [!Condition AutoAddPortfolioAccessEnabled]]
 
@@ -73,6 +82,7 @@ Metadata:
           - TagStartedKey
           - TagCompletedKey
           - IdentityCenterRegion
+          - IgnoreErrorsOfReRegistration
       -        
         Label:
           default: "Optional parameters"
@@ -92,6 +102,8 @@ Metadata:
           default: Auto-associate Lambda role with Account Factory portfolio
         IdentityCenterRegion:
           default: Identity Center region
+        IgnoreErrorsOfReRegistration:
+          default: Set To Yes To Ignore Errors Of Account Update Operations
         AutomationTargetAccountId:
           default: Account ID to update first
         AccountsToSkip:
@@ -212,6 +224,7 @@ Resources:
           TAG_COMPLETED: !Ref TagCompletedKey
           IDENTITY_CENTER_REGION: !Ref IdentityCenterRegion
           ACCOUNTS_TO_SKIP: !Ref AccountsToSkip
+          IGNORE_ERRORS_OF_RE_REGISTRATION: !Ref IgnoreErrorsOfReRegistration
       Code:
         ZipFile: |
           import os
@@ -233,6 +246,7 @@ Resources:
           TAG_COMPLETED = os.getenv("TAG_COMPLETED", "UpdateCompleted")
           IDENTITY_CENTER_REGION = (os.getenv("IDENTITY_CENTER_REGION") or "").strip()
           ACCOUNTS_TO_SKIP_RAW = os.getenv("ACCOUNTS_TO_SKIP", "")
+          IGNORE_ERRORS_OF_RE_REGISTRATION = (os.getenv("IGNORE_ERRORS_OF_RE_REGISTRATION", "No").strip().lower() == "yes")
 
 
           def _parse_accounts_to_skip(raw: str | None) -> set[str]:
@@ -270,20 +284,29 @@ Resources:
               s = f"{ts} record {op_id}".strip()
               return s[:240]
 
-          def _extract_completed_account(event: dict) -> tuple[str | None, str | None]:
+          def _extract_completed_account(event: dict) -> tuple[str | None, str | None, str | None]:
               d = (event or {}).get("detail") or {}
               sed = d.get("serviceEventDetails") or {}
               st = sed.get("updateManagedAccountStatus") or {}
-              if st.get("state") != "SUCCEEDED":
-                  return None, None
+              state = str(st.get("state") or "").upper()
+
+              if state and state not in ("SUCCEEDED", "SUCCESS") and not IGNORE_ERRORS_OF_RE_REGISTRATION:
+                  return None, None, state
+
+              if state and state not in ("SUCCEEDED", "SUCCESS"):
+                  log.warning(
+                      "Continuing after failed Control Tower re-registration lifecycle state %s because IgnoreErrorsOfReRegistration is Yes",
+                      state,
+                  )
+
               acct = st.get("account") or {}
-              return acct.get("accountId"), st.get("completedTimestamp")
+              completed_ts = st.get("completedTimestamp") or st.get("lastUpdatedTimestamp") or st.get("updatedTimestamp") or _now()
+              return acct.get("accountId"), completed_ts, state
 
           def _tag_resource(org, resource_id: str, key: str, value: str):
               org.tag_resource(ResourceId=resource_id, Tags=[{"Key": key, "Value": value}])
 
           def _tag_account_if_exists(org, account_id: str, key: str, value: str):
-              # Avoid failing the whole invocation due to a bad/placeholder test payload or a closed account.
               try:
                   org.describe_account(AccountId=account_id)
                   _tag_resource(org, account_id, key, value)
@@ -302,7 +325,6 @@ Resources:
                   return {t.get("Key") for t in tags if t.get("Key")}
               except ClientError as e:
                   code = (e.response.get("Error") or {}).get("Code", "")
-                  # If an account disappears/gets closed mid-run, skip it rather than failing the whole invocation.
                   if code in ("AccountNotFoundException", "TargetNotFoundException"):
                       return set()
                   raise
@@ -350,7 +372,6 @@ Resources:
               return first.get("arn") or first.get("Arn")
 
           def _core_accounts_from_landing_zone_manifest(ct) -> set[str]:
-              # Uses landing zone manifest to identify the true core accounts (security + log archive).
               cached = _CACHE.get("lz_core_accounts")
               if cached is not None:
                   return cached
@@ -543,20 +564,24 @@ Resources:
               sc = boto3.client("servicecatalog", config=CFG)
               sso = boto3.client("sso-admin", region_name=IDENTITY_CENTER_REGION, config=CFG)
               ids = boto3.client("identitystore", region_name=IDENTITY_CENTER_REGION, config=CFG)
-              ct = boto3.client("controltower", config=CFG)  # landing zone manifest lookup (assumes current region is Control Tower home region)
+              ct = boto3.client("controltower", config=CFG)  
 
               log.info("MAX_IN_CHANGE=%d TAG_STARTED=%s TAG_COMPLETED=%s",
                        MAX_IN_CHANGE, TAG_STARTED, TAG_COMPLETED)
 
-              # 1) Mark completed account from lifecycle event
-              completed_acct, completed_ts = _extract_completed_account(event)
+              completed_acct, completed_ts, completed_state = _extract_completed_account(event)
               if completed_acct and completed_ts:
                   if completed_acct in ACCOUNTS_TO_SKIP:
                       log.info("Ignoring completion tag for skipped account %s because it is configured in AccountsToSkip", completed_acct)
                   else:
+                      if completed_state and completed_state not in ("SUCCEEDED", "SUCCESS"):
+                          log.warning(
+                              "Tagging account %s as completed after failed lifecycle state %s because IgnoreErrorsOfReRegistration is Yes",
+                              completed_acct,
+                              completed_state,
+                          )
                       _tag_account_if_exists(org, completed_acct, TAG_COMPLETED, completed_ts)
 
-              # 2) Respect global max concurrency
               in_change = _count_pps_under_change(sc, MAX_IN_CHANGE)
               slots = max(0, MAX_IN_CHANGE - in_change)
               log.info("Currently UNDER_CHANGE/PLAN_IN_PROGRESS=%d; slots available=%d", in_change, slots)
@@ -573,7 +598,6 @@ Resources:
 
               started = 0
 
-              # 3) OU-ordered processing, nested OUs supported
               for ou_id in _iter_ou_ids(org):
                   if started >= slots:
                       break
@@ -594,14 +618,10 @@ Resources:
                           continue
                       if acct_status != "ACTIVE":
                           continue
-                      # Process only accounts with NO automation tags at all.
-                      # This prevents edge cases where someone manually tags an account and we still continue
-                      # scanning to find the next eligible untagged account.
                       tag_keys = _tag_keys(org, acct_id)
                       if (TAG_STARTED in tag_keys) or (TAG_COMPLETED in tag_keys):
                           continue
 
-                      # Only update accounts that are managed by Account Factory (PP exists)
                       pp = _get_pp_for_account(sc, acct_id)
                       if not pp:
                           continue
@@ -826,8 +846,11 @@ Resources:
             - UpdateManagedAccount
           serviceEventDetails:
             updateManagedAccountStatus:
-              state:
-                - SUCCEEDED
+              state: !If
+                - IgnoreErrorsOfReRegistrationEnabled
+                - - SUCCEEDED
+                  - FAILED
+                - - SUCCEEDED
       Targets:
         - Arn: !GetAtt AccountsEngineFunction.Arn
           Id: AccountsEngineTarget
@@ -974,8 +997,6 @@ Resources:
               return name
 
           def _get_current_ou_name(org, account_id: str) -> str:
-              # Resolve the account's CURRENT parent OU (or Root) name so we can pass it back to Account Factory
-              # without changing the OU placement.
               resp = org.list_parents(ChildId=account_id)
               parents = resp.get("Parents") or []
               if not parents:
@@ -1006,7 +1027,6 @@ Resources:
           
               raise Exception(f"Unsupported parent type {ptype} for accountId {account_id}")
           def _send_cfn_response(event: dict, context, status: str, reason: str, data: dict | None = None, physical_id: str | None = None):
-              # Best-effort CloudFormation custom resource response sender.
               try:
                   response_url = (event or {}).get("ResponseURL")
                   if not response_url:
@@ -1178,7 +1198,6 @@ Resources:
           
           
           def _run_single_account_update(account_id: str) -> dict:
-              # Single-account Account Factory update (no org enumeration).
               sc = boto3.client("servicecatalog", config=CFG)
               org = boto3.client("organizations", config=CFG)
               sso = boto3.client("sso-admin", region_name=IDENTITY_CENTER_REGION, config=CFG)
@@ -1280,7 +1299,6 @@ Resources:
                   {"Key": "lastName", "Value": last},
               ]
           
-              # Always pass the CURRENT OU name (resolved from Organizations) so the OU is non-null but not changed.
               params.insert(2, {"Key": "ManagedOrganizationalUnit", "Value": managed_ou})
           
               log.info("Updating accountId=%s (%s) PP=%s product=%s PA_ACTIVE=%s record=%s managedOU=%s",
@@ -1331,9 +1349,6 @@ Resources:
           
           
           def lambda_handler(event, context):
-              # CloudFormation custom resource support:
-              # - Create/Update: start the update for the target account and immediately respond to CloudFormation.
-              # - Delete: no-op and respond SUCCESS.
           
               is_cfn = isinstance(event, dict) and "RequestType" in event and "ResponseURL" in event
           
@@ -1635,7 +1650,6 @@ Resources:
                   if not portfolio_id:
                       raise Exception("Unable to determine Account Factory portfolio id")
           
-                  # Use a stable PhysicalResourceId so Delete can reverse the exact association.
                   phys_id = f"{portfolio_id}|{principal_arn}"
           
                   if req_type in ("Create", "Update"):
