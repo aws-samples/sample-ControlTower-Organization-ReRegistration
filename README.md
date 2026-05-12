@@ -4,7 +4,7 @@
 ![IaC](https://img.shields.io/badge/IaC-CloudFormation-orange)
 ![Architecture](https://img.shields.io/badge/Architecture-Event--Driven-green)
 ![Scale](https://img.shields.io/badge/Scale-Enterprise-red)
-![Version](https://img.shields.io/badge/Version-3.0-blue)
+![Version](https://img.shields.io/badge/Version-4.0-blue)
 
 > **Disclaimer:** Code is provided as-is to demonstrate a concept or workflow for AWS customers. You are responsible for ensuring it meets your requirements and for thoroughly reviewing and testing it in a sandbox environment before deploying to production.
 
@@ -155,9 +155,11 @@ are handled automatically.
 
 When using APIs, the behavior is different. Baseline and control operations are distinct, and `ResetEnabledBaseline` does not cover both.
 
-As mentioned earlier, our goal is to build a fully automated end-to-end solution that ensures the entire organization is properly updated after a landing zone change.
+As mentioned earlier, our goal is to build a fully automated end-to-end solution that ensures the entire organization is properly updated following a landing zone change.
 
-We start with account-level automation and then move to Organizational Unit automation.
+![Important](https://img.shields.io/badge/IMPORTANT-Automation%20Behavior-red?style=for-the-badge&logo=github)
+
+> ## Organizational Unit Engine V4.0 supports resetting optional controls first and then invoking `ResetEnabledBaseline`. This effectively simulates the same process performed through the Control Tower console, but in a fully automated manner. If optional controls are enabled, using only Organizational Unit Engine V4.0 is sufficient.
 
 ---
 
@@ -197,6 +199,12 @@ Let’s take a look at the organizational unit Automation workflow. The diagram 
 ---
 
   ## Organizational Units Engine Deployment Behavior Deep-Dive
+  
+  ![Important](https://img.shields.io/badge/IMPORTANT-READ%20CAREFULLY-red?style=for-the-badge&logo=github)
+
+> ## **Organizational Unit Engine V4.0 supports resetting optional controls first and then invoking `ResetEnabledBaseline`.**
+> ### **If optional controls are enabled, using only Organizational Unit Engine V4.0 is sufficient. The automation will begin by resetting optional controls first, after which `ResetEnabledBaseline` will be invoked, moving the OU into the `IN_PROGRESS` state.**
+> ### **Please do not manually re-register the OU during this process to avoid any interruption or conflicting operations.**
 
    1. CloudFormation begins by deploying a set of mandatory resources. These resources are created regardless of the parameter configuration.
        1. CloudWatch Log Groups
@@ -267,13 +275,23 @@ Let’s take a look at the organizational unit Automation workflow. The diagram 
       1. A comma-separated list of OU IDs that the automation will completely ignore until they are removed from the parameter value.
       2. This parameter can be used to exclude OUs that are still undergoing remediation or investigation, allowing the automation to continue processing the remaining OUs without interruption.
 
-   7. Organizational Unit ID to reset first <a id="ou-parameters-7"></a>
+   7. Ignore Errors Of Re-Registeration Operation <a id="ou-parameters-7"></a>
+
+      1. If set to `Yes`, the automation will continue running even if an OU fails during the re-registration process. Otherwise, the automation will pause when the re-registration process fails.
+
+   8. Organizational Unit ID to reset first <a id="ou-parameters-8"></a>
 
       1. If a value is provided, the Lambda function will be updated to pass the OU ID accordingly.
       2. CloudFormation will also create the custom resource `StartAutomationCustomResourceWithPortfolioAccess` to trigger `OUBaselineAutomationFunction` and provide the OU ID specified in this parameter.
       3. If the OU ID provided exists in **[List Of OUs To Skip](#ou-parameters-6)**, the operation will be skipped and no OU will be re-registered. You must update the parameter value and provide an OU ID that is not included in **[List Of OUs To Skip](#ou-parameters-6)**.
- 
-      
+
+   9. Email Recipients for SNS Notifications <a id="ou-parameters-9"></a>
+
+      1. A comma-separated list of email addresses that will receive SNS notifications if any OU fails during the registration process.
+      2. SNS notifications will be triggered whenever email recipients are configured, regardless of the value set for **[Ignore Errors Of Re-Registeration Operation](#ou-parameters-7)**.
+
+
+
 ### Accounts
 
 Let’s take a look at the Accounts Automation workflow. The diagram below illustrates the components that we will deep-dive into.
@@ -563,6 +581,15 @@ CloudFormation begins by deploying a set of mandatory resources.
    1. Please refer to **[Closed Account Sentinel](#closed-account-sentinel)** to help compile a list of all suspended accounts that are still managed by Control Tower by using **[Scanning Mode](#scanning-mode)**.
    2. To clean up Service Catalog provisioned products associated with the accounts, please refer to **[SC Cleanup Mode](#sc-clean-up-mode)**.
    3. The solution [CloudFormation-Stacksets-Cleanup](https://github.com/aws-samples/sample-CloudFormation-Stacksets-Cleanup) can then be used to clean up Control Tower StackSet instances. Please ensure that only **[clean-up-{timestamp}.csv](#cas-46)** is used when performing StackSet instance cleanup.
+
+9. Is the solution GovCloud compatible? <a id="faqs-9"></a>
+
+   1. Yes, the solution is GovCloud compatible.
+
+10. Is the solution compatible with Automatic Account Enrollment? <a id="faqs-10"></a>
+
+   1. Yes. OU Engine V4.0 supports resetting optional controls directly at the OU level, eliminating the need for provisioned products.
+
    
 ---
 
