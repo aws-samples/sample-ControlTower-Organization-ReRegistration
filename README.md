@@ -627,6 +627,7 @@ CloudFormation begins by deploying a set of mandatory resources.
 - 2026-05-1  - Mitigate IAM Propagation Race in Portfolio Access Setup 
 - 2026-05-6  - V2 supporting OU/Accounts skip
 - 2026-05-8  - V3 Closed Account Sentinel support
+- 2026-05-12 - V4 Updating OU engine logic eleminating the need for accounts engine even for optional controls
 
 ## Notices
 
@@ -635,7 +636,7 @@ Customers are responsible for making their own independent assessment of the inf
 This library is licensed under the MIT-0 License. See the [LICENSE](LICENSE) file.
 
 ## Authors
-- Karim Omar, Cloud Support Engineer
+- [Karim Omar, Cloud Support Engineer](https://www.linkedin.com/in/karim-omar-374a2140a)
 
 ## Security
 
