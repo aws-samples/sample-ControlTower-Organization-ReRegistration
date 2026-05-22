@@ -4,7 +4,7 @@
 ![IaC](https://img.shields.io/badge/IaC-CloudFormation-orange)
 ![Architecture](https://img.shields.io/badge/Architecture-Event--Driven-green)
 ![Scale](https://img.shields.io/badge/Scale-Enterprise-red)
-![Version](https://img.shields.io/badge/Version-4.0-blue)
+![Version](https://img.shields.io/badge/Version-4.1-blue)
 
 > **Disclaimer:** Code is provided as-is to demonstrate a concept or workflow for AWS customers. You are responsible for ensuring it meets your requirements and for thoroughly reviewing and testing it in a sandbox environment before deploying to production.
 
