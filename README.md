@@ -202,8 +202,30 @@ Let’s take a look at the organizational unit Automation workflow. The diagram 
   
   ![Important](https://img.shields.io/badge/IMPORTANT-READ%20CAREFULLY-red?style=for-the-badge&logo=github)
 
-> ## **Organizational Unit Engine V4.0 supports resetting optional controls first and then invoking `ResetEnabledBaseline`.**
-> ### **If optional controls are enabled, using only Organizational Unit Engine V4.0 is sufficient. The automation will begin by resetting optional controls first, after which `ResetEnabledBaseline` will be invoked, moving the OU into the `IN_PROGRESS` state.**
+> ## **Organizational Unit Engine starting from V4.0 supports resetting optional controls and invoking `ResetEnabledBaseline`.**
+> ### **If optional controls are enabled, using only Organizational Unit Engine >=V4.0 is sufficient. The following explains the automation flow.**
+1. If the enabled baseline is incompatible and `AutoUpdateBaseLine` is set to `true`:
+
+   * The automation starts `UpdateEnabledBaseline` first.
+   * The automation waits for the `UpdateEnabledBaseline` operation to reach the `SUCCEEDED` state.
+   * Optional controls are then reset after the enabled baseline upgrade completes successfully to avoid baseline version mismatch issues during the reset operation.
+   * Once completed, the automation proceeds to the next OU.
+
+2. If the enabled baseline is already compatible:
+
+   * The automation starts `ResetEnabledBaseline`.
+   * The automation waits for the `ResetEnabledBaseline` or `RegisterOrganizationalUnit` operation to reach the `SUCCEEDED` state.
+   * Optional controls are then reset if any optional controls are enabled on the OU.
+   * Once completed, the automation proceeds to the next OU.
+
+3. If no optional controls are enabled:
+
+   * No optional control reset workflow is started.
+   * The automation either runs `ResetEnabledBaseline` directly or starts `UpdateEnabledBaseline` first if the enabled baseline is incompatible and `AutoUpdateBaseLine` is set to `true`.
+   * Once completed, the automation proceeds to the next OU.
+
+---
+
 > ### **Please do not manually re-register the OU during this process to avoid any interruption or conflicting operations.**
 
    1. CloudFormation begins by deploying a set of mandatory resources. These resources are created regardless of the parameter configuration.
@@ -623,11 +645,12 @@ CloudFormation begins by deploying a set of mandatory resources.
 
 ## Revisions
 
-- 2026-04-15 - Initial release
-- 2026-05-1  - Mitigate IAM Propagation Race in Portfolio Access Setup 
-- 2026-05-6  - V2 supporting OU/Accounts skip
-- 2026-05-8  - V3 Closed Account Sentinel support
-- 2026-05-12 - V4 Updating OU engine logic eleminating the need for accounts engine even for optional controls
+- 2026-04-15 - Initial release.
+- 2026-05-1  - Mitigate IAM Propagation Race in Portfolio Access Setup. 
+- 2026-05-6  - V2 supporting OU/Accounts skip.
+- 2026-05-8  - V3 Closed Account Sentinel support.
+- 2026-05-12 - V4 Updating OU engine logic eleminating the need for accounts engine even for optional controls.
+- 2026-05-22 - V4.1 Updating OU engine logic to handle enabled baseline version mismatch.
 
 ## Notices
 
