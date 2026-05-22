@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  AWS Control Tower Account Re-registeration automation V4.0 OU-Engine.
+  AWS Control Tower Account Re-registeration automation V4.1 OU-Engine.
   Targets only Control Tower-managed OUs, skips the core OU discovered from the landing zone manifest, skips ROOT, supports nested OUs. for all details, please refer to https://github.com/aws-samples/sample-ControlTower-Organization-ReRegistration
 
 Parameters:
@@ -292,6 +292,18 @@ Resources:
           OPTIONAL_CONTROLS_STATE_MACHINE_ARN = (os.environ.get("OPTIONAL_CONTROLS_STATE_MACHINE_ARN") or "").strip()
           CONTROL_OPERATION_LIMIT = 100
           CONTROL_OPERATION_WAIT_SECONDS = 60
+          BASELINE_START_CONFLICT_WAIT_SECONDS = int(os.environ.get("BASELINE_START_CONFLICT_WAIT_SECONDS", "30"))
+          BASELINE_START_CONFLICT_MAX_ATTEMPTS = int(os.environ.get("BASELINE_START_CONFLICT_MAX_ATTEMPTS", "12"))
+          CONTROL_RESET_OPERATION_MAX_RETRIES = int(os.environ.get("CONTROL_RESET_OPERATION_MAX_RETRIES", "3"))
+          CONTROL_RESET_RETRYABLE_FAILURE_MESSAGE_PARTS = (
+              "internal failure",
+              "internal error",
+              "try again",
+              "temporarily unavailable",
+              "temporary failure",
+              "service unavailable",
+              "service is unavailable",
+          )
           CONTROL_RESET_BUSY_STATUSES = {
               "IN_PROGRESS",
               "PROCESSING",
@@ -423,6 +435,20 @@ Resources:
               keys = {str(t.get("Key")).strip() for t in tags if t.get("Key")}
               _CACHE["tag_keys"][resource_id] = set(keys)
               return set(keys)
+
+
+          def _tag_value(org, resource_id, key):
+              try:
+                  tags = (org.list_tags_for_resource(ResourceId=resource_id).get("Tags") or [])
+              except ClientError as e:
+                  code = (e.response.get("Error") or {}).get("Code", "")
+                  if code in ("OrganizationalUnitNotFoundException", "AWSOrganizationsNotInUseException"):
+                      return ""
+                  raise
+              for tag in tags:
+                  if str(tag.get("Key") or "").strip() == key:
+                      return str(tag.get("Value") or "").strip()
+              return ""
 
 
           def _tag_resource(org, resource_id, key, value):
@@ -1024,6 +1050,54 @@ Resources:
               )
 
 
+          def _is_retryable_control_operation_failure(status_message):
+              msg = str(status_message or "").lower()
+              return any(part in msg for part in CONTROL_RESET_RETRYABLE_FAILURE_MESSAGE_PARTS)
+
+
+          def _control_reset_attempt(item):
+              try:
+                  return max(int(item.get("resetAttempt") or 1), 1)
+              except Exception:
+                  return 1
+
+
+          def _is_baseline_operation_in_progress_error(error):
+              err = error.response.get("Error") or {}
+              code = err.get("Code", "")
+              msg = str(err.get("Message", ""))
+              return code == "ConflictException" and "another operation is in progress" in msg.lower()
+
+
+          def _call_baseline_start_with_conflict_wait(ct_method, kwargs, ou_id, action):
+              last_error = None
+              for attempt in range(1, BASELINE_START_CONFLICT_MAX_ATTEMPTS + 1):
+                  try:
+                      return ct_method(**kwargs)
+                  except ClientError as e:
+                      if not _is_baseline_operation_in_progress_error(e):
+                          raise
+                      last_error = e
+                      if attempt >= BASELINE_START_CONFLICT_MAX_ATTEMPTS:
+                          log.error(
+                              "Control Tower baseline %s for OU %s is still blocked by another operation after %d attempts",
+                              action,
+                              ou_id,
+                              attempt,
+                          )
+                          raise
+                      log.warning(
+                          "Control Tower baseline %s for OU %s is blocked because another operation is in progress. Waiting %s seconds before retry %d/%d",
+                          action,
+                          ou_id,
+                          BASELINE_START_CONFLICT_WAIT_SECONDS,
+                          attempt + 1,
+                          BASELINE_START_CONFLICT_MAX_ATTEMPTS,
+                      )
+                      time.sleep(BASELINE_START_CONFLICT_WAIT_SECONDS)
+              raise last_error
+
+
           def _execute_baseline_plans_for_ou(ct, ou_id, plans):
               ops = []
               planned_update_version = None
@@ -1037,7 +1111,12 @@ Resources:
                       }
                       if plan.get("parameters"):
                           update_kwargs["parameters"] = plan["parameters"]
-                      resp = ct.update_enabled_baseline(**update_kwargs)
+                      resp = _call_baseline_start_with_conflict_wait(
+                          ct.update_enabled_baseline,
+                          update_kwargs,
+                          ou_id,
+                          "update",
+                      )
                       op_id = _operation_identifier(resp)
                       planned_update_version = plan["targetBaselineVersion"]
                       op = {
@@ -1050,7 +1129,12 @@ Resources:
                           op["parameters"] = plan["parameters"]
                       ops.append(op)
                   else:
-                      resp = ct.reset_enabled_baseline(enabledBaselineIdentifier=enabled_id)
+                      resp = _call_baseline_start_with_conflict_wait(
+                          ct.reset_enabled_baseline,
+                          {"enabledBaselineIdentifier": enabled_id},
+                          ou_id,
+                          "reset",
+                      )
                       op_id = _operation_identifier(resp)
                       ops.append({
                           "action": "reset",
@@ -1063,18 +1147,20 @@ Resources:
               return {"status": "started", "ou_id": ou_id, "operations": ops}
 
 
-          def _start_optional_controls_state_machine(ou_id, event_time, manual, plans, reset_plan):
+          def _start_optional_controls_state_machine(ou_id, event_time, manual, reset_plan, lifecycle_completion=None, operation_marker=None):
               if not OPTIONAL_CONTROLS_STATE_MACHINE_ARN:
                   raise RuntimeError("OPTIONAL_CONTROLS_STATE_MACHINE_ARN is not configured")
 
-              execution_name = f"optional-controls-{ou_id}-{uuid.uuid4().hex[:12]}"
+              dedupe_marker = operation_marker or event_time or "unknown"
+              execution_fingerprint = uuid.uuid5(uuid.NAMESPACE_DNS, f"{ou_id}:{dedupe_marker}").hex[:12]
+              execution_name = f"optional-controls-{ou_id[:40]}-{execution_fingerprint}"
               initially_skipped = reset_plan.get("skipped") or []
               payload = {
-                  "action": "ResetOptionalControlsAndStartBaseline",
+                  "action": "ResetOptionalControlsAfterBaselineSuccess",
                   "ou_id": ou_id,
                   "event_time": event_time,
                   "manual": bool(manual),
-                  "baselinePlans": plans,
+                  "lifecycleCompletion": lifecycle_completion or {},
                   "pending": reset_plan.get("resettable") or [],
                   "inFlight": [],
                   "completed": [],
@@ -1086,13 +1172,32 @@ Resources:
                   "waitSeconds": CONTROL_OPERATION_WAIT_SECONDS,
               }
 
-              resp = _sfn_client().start_execution(
-                  stateMachineArn=OPTIONAL_CONTROLS_STATE_MACHINE_ARN,
-                  name=execution_name,
-                  input=json.dumps(payload),
-              )
+              try:
+                  resp = _sfn_client().start_execution(
+                      stateMachineArn=OPTIONAL_CONTROLS_STATE_MACHINE_ARN,
+                      name=execution_name,
+                      input=json.dumps(payload),
+                  )
+              except ClientError as e:
+                  code = (e.response.get("Error") or {}).get("Code", "")
+                  if code == "ExecutionAlreadyExists":
+                      log.warning(
+                          "Optional-control reset state machine execution %s already exists for OU %s. Treating this as a duplicate lifecycle event.",
+                          execution_name,
+                          ou_id,
+                      )
+                      return {
+                          "status": "optional-controls-state-machine-already-started",
+                          "ou_id": ou_id,
+                          "executionName": execution_name,
+                          "allOptionalControlsCount": payload["allOptionalControlsCount"],
+                          "resettableOptionalControlsCount": len(payload["pending"]),
+                          "skippedOptionalControlsCount": payload["skippedCount"],
+                      }
+                  raise
+
               log.info(
-                  "Started optional-control reset state machine for OU %s. ExecutionArn=%s total=%s resettable=%s skipped=%s skippedSummary=%s",
+                  "Started optional-control reset state machine for OU %s after baseline lifecycle success. ExecutionArn=%s total=%s resettable=%s skipped=%s skippedSummary=%s",
                   ou_id,
                   resp.get("executionArn"),
                   payload["allOptionalControlsCount"],
@@ -1101,9 +1206,10 @@ Resources:
                   payload["skippedSummary"],
               )
               return {
-                  "status": "optional-controls-state-machine-started",
+                  "status": "optional-controls-state-machine-started-after-baseline-success",
                   "ou_id": ou_id,
                   "stateMachineExecutionArn": resp.get("executionArn"),
+                  "executionName": execution_name,
                   "allOptionalControlsCount": payload["allOptionalControlsCount"],
                   "resettableOptionalControlsCount": len(payload["pending"]),
                   "skippedOptionalControlsCount": payload["skippedCount"],
@@ -1291,23 +1397,21 @@ Resources:
                   return {"status": "skip-no-resettable-baselines", "ou_id": ou_id}
 
               started_value = ("manual-" if manual else "") + event_time
-              try:
-                  _tag_ou_if_exists(org, ou_id, TAG_STARTED, started_value)
-              except Exception as e:
-                  return {"status": "tag-start-failed", "ou_id": ou_id, "error": str(e)}
+              result = _execute_baseline_plans_for_ou(ct, ou_id, plans)
 
-              ou_arn = (_ou_meta(org, ou_id).get("Arn") or "").strip()
-              optional_control_plan = _optional_control_reset_plan_for_ou(ct, ou_arn)
-              if optional_control_plan.get("total", 0) > 0:
-                  return _start_optional_controls_state_machine(
-                      ou_id=ou_id,
-                      event_time=event_time,
-                      manual=manual,
-                      plans=plans,
-                      reset_plan=optional_control_plan,
-                  )
+              if result.get("status") == "started":
+                  try:
+                      _tag_ou_if_exists(org, ou_id, TAG_STARTED, started_value)
+                  except Exception as e:
+                      log.warning(
+                          "Baseline operation was started for OU %s, but tagging %s failed: %s",
+                          ou_id,
+                          TAG_STARTED,
+                          e,
+                      )
+                      result["tagStartWarning"] = str(e)
 
-              return _execute_baseline_plans_for_ou(ct, ou_id, plans)
+              return result
 
 
           def _handle_optional_controls_state(event):
@@ -1318,15 +1422,7 @@ Resources:
               if not OU_ID_RE.match(ou_id):
                   raise ValueError(f"Invalid ou_id in optional control state machine payload: {ou_id}")
 
-              plans = event.get("baselinePlans") or []
-              if not plans:
-                  managed, enabled, reason = _is_control_tower_managed_ou(ct, ou_id)
-                  if not managed:
-                      raise RuntimeError(f"OU {ou_id} is no longer eligible for baseline action: {reason}")
-                  for summary in enabled:
-                      plan = _baseline_plan_for_summary(ct, summary)
-                      if plan.get("action") != "skip":
-                          plans.append(plan)
+              lifecycle_completion = event.get("lifecycleCompletion") or {}
 
               pending = list(event.get("pending") or [])
               in_flight = list(event.get("inFlight") or [])
@@ -1358,14 +1454,36 @@ Resources:
                   if status.get("statusMessage"):
                       compact["statusMessage"] = str(status.get("statusMessage"))[:1000]
 
+                  reset_attempt = _control_reset_attempt(item)
+                  compact["resetAttempt"] = reset_attempt
+
                   if op_status in ("SUCCEEDED", "SUCCESS", "SUCEEDED"):
                       completed.append(compact)
                       if enabled_id:
                           completed_ids.add(enabled_id)
                   elif op_status == "FAILED":
-                      failed.append(compact)
-                      if enabled_id:
-                          failed_ids.add(enabled_id)
+                      status_message = str(status.get("statusMessage") or "")
+                      if _is_retryable_control_operation_failure(status_message) and reset_attempt < CONTROL_RESET_OPERATION_MAX_RETRIES:
+                          retry_item = {
+                              "enabledControlIdentifier": enabled_id,
+                              "controlIdentifier": item.get("controlIdentifier", ""),
+                              "resetAttempt": reset_attempt + 1,
+                              "lastFailedOperationIdentifier": op_id,
+                              "lastFailureStatusMessage": status_message[:1000],
+                          }
+                          pending.append(retry_item)
+                          log.warning(
+                              "ResetEnabledControl operation %s for %s failed with retryable status message on attempt %d/%d. Re-queueing the control. Message=%s",
+                              op_id,
+                              enabled_id,
+                              reset_attempt,
+                              CONTROL_RESET_OPERATION_MAX_RETRIES,
+                              status_message[:1000],
+                          )
+                      else:
+                          failed.append(compact)
+                          if enabled_id:
+                              failed_ids.add(enabled_id)
                   else:
                       still_in_flight.append(compact)
               in_flight = still_in_flight
@@ -1415,10 +1533,12 @@ Resources:
                   try:
                       resp = ct.reset_enabled_control(enabledControlIdentifier=enabled_id)
                       op_id = _operation_identifier(resp)
+                      reset_attempt = _control_reset_attempt(item)
                       in_flight.append({
                           "enabledControlIdentifier": enabled_id,
                           "controlIdentifier": item.get("controlIdentifier", ""),
                           "operationIdentifier": op_id,
+                          "resetAttempt": reset_attempt,
                       })
                       in_flight_ids.add(enabled_id)
                       available_slots -= 1
@@ -1455,11 +1575,57 @@ Resources:
                       log.exception("ResetEnabledControl failed for %s", enabled_id)
 
               if failed:
-                  raise RuntimeError(f"One or more resettable optional controls failed for OU {ou_id}. See CloudWatch Logs for details. Failed count: {len(failed)}")
+                  log.error(
+                      "One or more resettable optional controls failed for OU %s. Failed sample: %s",
+                      ou_id,
+                      json.dumps(failed[:10], default=str),
+                  )
+                  if IGNORE_ERRORS_OF_RE_REGISTRATION:
+                      log.warning(
+                          "Continuing after optional-control reset failures for OU %s because IgnoreErrorsOfReRegistration is Yes. Failed count=%d",
+                          ou_id,
+                          len(failed),
+                      )
+                      completion_ts = lifecycle_completion.get("completedTimestamp") or event.get("event_time") or _now()
+                      continuation = _complete_ou_and_start_next(
+                          org,
+                          ct,
+                          completed_ou=ou_id,
+                          completed_ts=completion_ts,
+                          event_name=lifecycle_completion.get("eventName") or "OptionalControlsReset",
+                          state=lifecycle_completion.get("state") or "SUCCEEDED",
+                          optional_controls_result={
+                              "status": "optional-controls-failed-ignored",
+                              "completedOptionalControlsCount": len(completed),
+                              "failedOptionalControlsCount": len(failed),
+                              "failedOptionalControlsSample": failed[:10],
+                              "skippedOptionalControlsCount": initial_skipped_count + len(skipped),
+                              "skippedSummary": skipped_summary,
+                              "allOptionalControlsCount": event.get("allOptionalControlsCount", len(completed) + len(failed) + initial_skipped_count + len(skipped)),
+                          },
+                      )
+                      return {
+                          "optionalControlsComplete": True,
+                          "optionalControlsFailedIgnored": True,
+                          "ou_id": ou_id,
+                          "completedOptionalControlsCount": len(completed),
+                          "failedOptionalControlsCount": len(failed),
+                          "failedOptionalControlsSample": failed[:10],
+                          "skippedOptionalControlsCount": initial_skipped_count + len(skipped),
+                          "skippedSummary": skipped_summary,
+                          "allOptionalControlsCount": event.get("allOptionalControlsCount", len(completed) + len(failed) + initial_skipped_count + len(skipped)),
+                          "continuation": continuation,
+                      }
+
+                  raise RuntimeError(
+                      "One or more resettable optional controls failed for OU "
+                      f"{ou_id}. Failed count: {len(failed)}. "
+                      f"Failed sample: {json.dumps(failed[:5], default=str)}"
+                  )
 
               if pending or in_flight:
                   event.update({
-                      "baselinePlans": plans,
+                      "lifecycleCompletion": lifecycle_completion,
                       "pending": pending,
                       "inFlight": in_flight,
                       "completed": completed,
@@ -1472,15 +1638,30 @@ Resources:
                   })
                   return event
 
-              baseline_result = _execute_baseline_plans_for_ou(ct, ou_id, plans)
+              completion_ts = lifecycle_completion.get("completedTimestamp") or event.get("event_time") or _now()
+              continuation = _complete_ou_and_start_next(
+                  org,
+                  ct,
+                  completed_ou=ou_id,
+                  completed_ts=completion_ts,
+                  event_name=lifecycle_completion.get("eventName") or "OptionalControlsReset",
+                  state=lifecycle_completion.get("state") or "SUCCEEDED",
+                  optional_controls_result={
+                      "optionalControlsComplete": True,
+                      "completedOptionalControlsCount": len(completed),
+                      "skippedOptionalControlsCount": initial_skipped_count + len(skipped),
+                      "skippedSummary": skipped_summary,
+                      "allOptionalControlsCount": event.get("allOptionalControlsCount", len(completed) + initial_skipped_count + len(skipped)),
+                  },
+              )
               return {
                   "optionalControlsComplete": True,
                   "ou_id": ou_id,
-                  "baselineStart": baseline_result,
                   "completedOptionalControlsCount": len(completed),
                   "skippedOptionalControlsCount": initial_skipped_count + len(skipped),
                   "skippedSummary": skipped_summary,
                   "allOptionalControlsCount": event.get("allOptionalControlsCount", len(completed) + initial_skipped_count + len(skipped)),
+                  "continuation": continuation,
               }
 
 
@@ -1497,7 +1678,7 @@ Resources:
               skipped_count = int(state.get("skippedCount") or 0) + len(skipped)
 
               log.error(
-                  "Optional-control reset workflow failed for OU %s. Baseline action was not started. Error=%s Cause=%s pending=%d inFlight=%d completed=%d failed=%d skipped=%d. SNS notification is intentionally not sent for control reset failures.",
+                  "Optional-control reset workflow failed for OU %s after baseline lifecycle success. Error=%s Cause=%s pending=%d inFlight=%d completed=%d failed=%d skipped=%d.",
                   ou_id or "UNKNOWN",
                   failure.get("Error", ""),
                   failure.get("Cause", ""),
@@ -1511,11 +1692,47 @@ Resources:
               if failed:
                   log.error("Optional-control failed sample for OU %s: %s", ou_id or "UNKNOWN", json.dumps(failed[:10], default=str))
 
+              if IGNORE_ERRORS_OF_RE_REGISTRATION and ou_id:
+                  lifecycle_completion = state.get("lifecycleCompletion") or {}
+                  completion_ts = lifecycle_completion.get("completedTimestamp") or state.get("event_time") or _now()
+                  continuation = _complete_ou_and_start_next(
+                      _org_client(),
+                      _ct_client(),
+                      completed_ou=ou_id,
+                      completed_ts=completion_ts,
+                      event_name=lifecycle_completion.get("eventName") or "OptionalControlsResetFailure",
+                      state=lifecycle_completion.get("state") or "SUCCEEDED",
+                      optional_controls_result={
+                          "status": "optional-controls-workflow-failed-ignored",
+                          "error": failure.get("Error", ""),
+                          "cause": failure.get("Cause", ""),
+                          "pendingCount": len(pending),
+                          "inFlightCount": len(in_flight),
+                          "completedCount": len(completed),
+                          "failedCount": len(failed),
+                          "skippedCount": skipped_count,
+                      },
+                  )
+                  return {
+                      "status": "optional-controls-failure-ignored",
+                      "continueAfterOptionalControlsFailure": True,
+                      "ou_id": ou_id,
+                      "baselineCompleted": True,
+                      "error": failure.get("Error", ""),
+                      "cause": failure.get("Cause", ""),
+                      "pendingCount": len(pending),
+                      "inFlightCount": len(in_flight),
+                      "completedCount": len(completed),
+                      "failedCount": len(failed),
+                      "skippedCount": skipped_count,
+                      "continuation": continuation,
+                  }
+
               return {
                   "status": "optional-controls-failure-recorded",
+                  "continueAfterOptionalControlsFailure": False,
                   "ou_id": ou_id,
-                  "snsNotification": "not-sent-control-reset-failure",
-                  "baselineStarted": False,
+                  "baselineCompleted": True,
                   "error": failure.get("Error", ""),
                   "cause": failure.get("Cause", ""),
                   "pendingCount": len(pending),
@@ -1544,6 +1761,29 @@ Resources:
                       or _parse_ou_id((status.get("organizationalUnit") or {}).get("organizationalUnitId"))
                       or _parse_ou_id((detail.get("requestParameters") or {}).get("organizationalUnitId"))
                   )
+              elif event_name in ("ResetEnabledBaseline", "UpdateEnabledBaseline"):
+                  status_key = {
+                      "ResetEnabledBaseline": "resetEnabledBaselineStatus",
+                      "UpdateEnabledBaseline": "updateEnabledBaselineStatus",
+                  }.get(event_name)
+                  status = service.get(status_key) or {}
+                  details = status.get("enabledBaselineDetails") or {}
+                  summary = details.get("statusSummary") or {}
+                  state = str(summary.get("status") or status.get("state") or "").upper()
+                  completed = status.get("completedTimestamp") or completed
+                  target_identifier = (
+                      details.get("targetIdentifier")
+                      or status.get("targetIdentifier")
+                      or (detail.get("requestParameters") or {}).get("targetIdentifier")
+                      or ""
+                  )
+                  ou_id = _parse_ou_id(target_identifier)
+                  if not ou_id:
+                      log.info(
+                          "Ignoring %s lifecycle event because targetIdentifier is not an OU target: %s",
+                          event_name,
+                          target_identifier or "missing",
+                      )
 
               return event_name, ou_id, state, completed
 
@@ -1595,6 +1835,96 @@ Resources:
               return None
 
 
+          def _complete_ou_and_start_next(org, ct, completed_ou, completed_ts, event_name, state, optional_controls_result=None):
+              if completed_ou:
+                  if completed_ou in OUS_TO_SKIP:
+                      log.info("Ignoring completion tag for skipped OU %s because it is configured in OUsToSkip", completed_ou)
+                  else:
+                      if state and state not in ("SUCCEEDED", "SUCCESS"):
+                          log.warning(
+                              "Tagging OU %s as completed after failed lifecycle state %s because IgnoreErrorsOfReRegistration is Yes",
+                              completed_ou,
+                              state,
+                          )
+                      _tag_ou_if_exists(org, completed_ou, TAG_COMPLETED, completed_ts)
+
+              next_ou = _next_candidate_ou(org, ct)
+              if not next_ou:
+                  result = {"status": "done-no-eligible-ou", "completedOu": completed_ou, "eventName": event_name}
+                  if optional_controls_result:
+                      result["optionalControls"] = optional_controls_result
+                  return result
+
+              result = _start_reset_for_ou(org, ct, next_ou, _now(), manual=False)
+              result["completedOu"] = completed_ou
+              result["eventName"] = event_name
+              result["lifecycleState"] = state
+              if optional_controls_result:
+                  result["optionalControls"] = optional_controls_result
+              return result
+
+
+          def _handle_completed_ou_after_baseline_lifecycle(org, ct, completed_ou, completed_ts, event_name, state):
+              if not completed_ou:
+                  return {
+                      "status": "ignored-lifecycle-event-without-ou-target",
+                      "eventName": event_name,
+                      "lifecycleState": state,
+                  }
+
+              if completed_ou in OUS_TO_SKIP:
+                  log.info("Skipping optional-control reset for OU %s because it is configured in OUsToSkip", completed_ou)
+                  return _complete_ou_and_start_next(org, ct, completed_ou, completed_ts, event_name, state)
+
+              current_tags = _tag_keys(org, completed_ou)
+              if TAG_COMPLETED in current_tags:
+                  log.info(
+                      "Ignoring duplicate lifecycle event %s for OU %s because %s is already present",
+                      event_name,
+                      completed_ou,
+                      TAG_COMPLETED,
+                  )
+                  return {
+                      "status": "ignored-duplicate-completed-ou",
+                      "completedOu": completed_ou,
+                      "eventName": event_name,
+                      "lifecycleState": state,
+                  }
+
+              if state and state not in ("SUCCEEDED", "SUCCESS"):
+                  return _complete_ou_and_start_next(org, ct, completed_ou, completed_ts, event_name, state)
+
+              operation_marker = _tag_value(org, completed_ou, TAG_STARTED) or completed_ts or event_name
+              ou_arn = (_ou_meta(org, completed_ou).get("Arn") or "").strip()
+              optional_control_plan = _optional_control_reset_plan_for_ou(ct, ou_arn)
+              if optional_control_plan.get("total", 0) > 0:
+                  optional_result = _start_optional_controls_state_machine(
+                      ou_id=completed_ou,
+                      event_time=completed_ts,
+                      manual=False,
+                      reset_plan=optional_control_plan,
+                      lifecycle_completion={
+                          "eventName": event_name,
+                          "state": state,
+                          "completedTimestamp": completed_ts,
+                      },
+                      operation_marker=operation_marker,
+                  )
+                  optional_result["completedOu"] = completed_ou
+                  optional_result["eventName"] = event_name
+                  optional_result["lifecycleState"] = state
+                  return optional_result
+
+              return _complete_ou_and_start_next(
+                  org,
+                  ct,
+                  completed_ou,
+                  completed_ts,
+                  event_name,
+                  state,
+                  optional_controls_result={"status": "no-optional-controls", "totalOptionalControls": 0},
+              )
+
           def _handle_custom_resource(event, context):
               request_type = event.get("RequestType")
               props = event.get("ResourceProperties") or {}
@@ -1631,7 +1961,7 @@ Resources:
               ct = _ct_client()
 
               event_name, completed_ou, state, completed_ts = _extract_completion(event)
-              if event_name != "RegisterOrganizationalUnit":
+              if event_name not in ("RegisterOrganizationalUnit", "ResetEnabledBaseline", "UpdateEnabledBaseline"):
                   return {"status": "ignored-event", "eventName": event_name}
 
               if state and state not in ("SUCCEEDED", "SUCCESS"):
@@ -1643,33 +1973,13 @@ Resources:
                       completed_ou or "unknown",
                   )
 
-              if completed_ou:
-                  if completed_ou in OUS_TO_SKIP:
-                      log.info("Ignoring completion tag for skipped OU %s because it is configured in OUsToSkip", completed_ou)
-                  else:
-                      if state and state not in ("SUCCEEDED", "SUCCESS"):
-                          log.warning(
-                              "Tagging OU %s as completed after failed lifecycle state %s because IgnoreErrorsOfReRegistration is Yes",
-                              completed_ou,
-                              state,
-                          )
-                      _tag_ou_if_exists(org, completed_ou, TAG_COMPLETED, completed_ts)
-
-              next_ou = _next_candidate_ou(org, ct)
-              if not next_ou:
-                  return {"status": "done-no-eligible-ou", "completedOu": completed_ou, "eventName": event_name}
-
-              result = _start_reset_for_ou(org, ct, next_ou, _now(event), manual=False)
-              result["completedOu"] = completed_ou
-              result["eventName"] = event_name
-              result["lifecycleState"] = state
-              return result
+              return _handle_completed_ou_after_baseline_lifecycle(org, ct, completed_ou, completed_ts, event_name, state)
 
 
           def lambda_handler(event, context):
               log.info("Received event: %s", json.dumps(event))
               try:
-                  if event.get("action") == "ResetOptionalControlsAndStartBaseline":
+                  if event.get("action") == "ResetOptionalControlsAfterBaselineSuccess":
                       return _handle_optional_controls_state(event)
                   if event.get("action") == "RecordOptionalControlsFailure":
                       return _handle_optional_controls_failure(event)
@@ -1751,7 +2061,7 @@ Resources:
         Level: ALL
       DefinitionString: !Sub |
         {
-          "Comment": "Reset resettable optional Control Tower controls for an OU before starting the baseline action.",
+          "Comment": "Reset resettable optional Control Tower controls for an OU after the baseline lifecycle succeeds, then continue to the next OU.",
           "StartAt": "ResetOptionalControlsBatch",
           "States": {
             "ResetOptionalControlsBatch": {
@@ -1815,12 +2125,23 @@ Resources:
                   "Next": "FailOptionalControlsReset"
                 }
               ],
-              "Next": "FailOptionalControlsReset"
+              "Next": "OptionalControlsFailureAction"
+            },
+            "OptionalControlsFailureAction": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.continueAfterOptionalControlsFailure",
+                  "BooleanEquals": true,
+                  "Next": "Done"
+                }
+              ],
+              "Default": "FailOptionalControlsReset"
             },
             "FailOptionalControlsReset": {
               "Type": "Fail",
               "Error": "OptionalControlsResetFailed",
-              "Cause": "One or more optional controls failed to reset. Baseline action was not started for this OU."
+              "Cause": "One or more optional controls failed to reset after baseline lifecycle success. The next OU is started only when IgnoreErrorsOfReRegistration is Yes."
             },
             "OptionalControlsComplete": {
               "Type": "Choice",
@@ -1915,7 +2236,7 @@ Resources:
   RegisterOrganizationalUnitRule:
     Type: AWS::Events::Rule
     Properties:
-      Description: Invokes the OU baseline automation on successful Control Tower OU registration events.
+      Description: Invokes the OU baseline automation on Control Tower OU baseline and re-registration lifecycle events.
       EventPattern:
         source:
           - aws.controltower
@@ -1926,6 +2247,8 @@ Resources:
             - controltower.amazonaws.com
           eventName:
             - RegisterOrganizationalUnit
+            - ResetEnabledBaseline
+            - UpdateEnabledBaseline
       State: !Ref EnableEventRule
       Targets:
         - Arn: !GetAtt OUBaselineAutomationFunction.Arn
@@ -2642,36 +2965,62 @@ Resources:
 
           def _extract_failure_context(event):
               detail = event.get("detail") or {}
-              status = _get(detail, "serviceEventDetails", "registerOrganizationalUnitStatus") or {}
-              ou_obj = status.get("organizationalUnit") or {}
+              event_name = detail.get("eventName") or "RegisterOrganizationalUnit"
+              service = detail.get("serviceEventDetails") or {}
 
-              ou_id = _parse_ou_id(_first_non_empty(
-                  status.get("organizationalUnitId"),
-                  ou_obj.get("organizationalUnitId"),
-                  ou_obj.get("id"),
-                  _get(detail, "requestParameters", "organizationalUnitId"),
-                  _get(detail, "requestParameters", "organizationalUnit", "organizationalUnitId"),
-                  _get(detail, "responseElements", "organizationalUnitId"),
-              ))
-              ou_name = _first_non_empty(
-                  status.get("organizationalUnitName"),
-                  ou_obj.get("organizationalUnitName"),
-                  ou_obj.get("name"),
-                  ou_obj.get("Name"),
-              )
+              if event_name == "RegisterOrganizationalUnit":
+                  status = service.get("registerOrganizationalUnitStatus") or {}
+                  ou_obj = status.get("organizationalUnit") or {}
+                  state = str(status.get("state") or "FAILED").upper()
+                  ou_id = _parse_ou_id(_first_non_empty(
+                      status.get("organizationalUnitId"),
+                      ou_obj.get("organizationalUnitId"),
+                      ou_obj.get("id"),
+                      _get(detail, "requestParameters", "organizationalUnitId"),
+                      _get(detail, "requestParameters", "organizationalUnit", "organizationalUnitId"),
+                      _get(detail, "responseElements", "organizationalUnitId"),
+                  ))
+                  ou_name = _first_non_empty(
+                      status.get("organizationalUnitName"),
+                      ou_obj.get("organizationalUnitName"),
+                      ou_obj.get("name"),
+                      ou_obj.get("Name"),
+                  )
+                  status_message = status.get("message") or "AWS Control Tower failed to register an organizational unit."
+              else:
+                  status_key = {
+                      "ResetEnabledBaseline": "resetEnabledBaselineStatus",
+                      "UpdateEnabledBaseline": "updateEnabledBaselineStatus",
+                  }.get(event_name, "")
+                  status = service.get(status_key) or {}
+                  details = status.get("enabledBaselineDetails") or {}
+                  summary = details.get("statusSummary") or {}
+                  state = str(summary.get("status") or status.get("state") or "FAILED").upper()
+                  ou_id = _parse_ou_id(_first_non_empty(
+                      details.get("targetIdentifier"),
+                      status.get("targetIdentifier"),
+                      _get(detail, "requestParameters", "targetIdentifier"),
+                  ))
+                  ou_name = ""
+                  status_message = _first_non_empty(
+                      summary.get("statusMessage"),
+                      summary.get("message"),
+                      status.get("message"),
+                      f"AWS Control Tower {event_name} failed.",
+                  )
 
               return {
                   "message": "Control Tower OU re-registration failed.",
                   "stackName": STACK_NAME,
-                  "eventName": detail.get("eventName") or "RegisterOrganizationalUnit",
-                  "state": str(status.get("state") or "FAILED").upper(),
+                  "eventName": event_name,
+                  "state": state,
                   "eventTime": event.get("time") or detail.get("eventTime") or "",
                   "requestedTimestamp": status.get("requestedTimestamp") or "",
                   "completedTimestamp": status.get("completedTimestamp") or "",
                   "organizationalUnitId": ou_id,
                   "organizationalUnitName": ou_name,
                   "region": event.get("region") or detail.get("awsRegion") or os.environ.get("AWS_REGION", ""),
-                  "statusMessage": status.get("message") or "AWS Control Tower failed to register an organizational unit.",
+                  "statusMessage": status_message,
                   "eventId": event.get("id") or detail.get("eventID") or "",
                   "detailSource": "event" if ou_id or ou_name else "unresolved",
               }
@@ -2994,7 +3343,7 @@ Resources:
     Condition: HasSNSNotificationEmails
     Type: AWS::Events::Rule
     Properties:
-      Description: Sends SNS notifications when Control Tower RegisterOrganizationalUnit reports FAILED.
+      Description: Sends SNS notifications when Control Tower OU baseline or re-registration lifecycle events report FAILED.
       State: ENABLED
       EventPattern:
         source:
@@ -3004,12 +3353,29 @@ Resources:
         detail:
           eventSource:
             - controltower.amazonaws.com
-          eventName:
-            - RegisterOrganizationalUnit
-          serviceEventDetails:
-            registerOrganizationalUnitStatus:
-              state:
-                - FAILED
+          $or:
+            - eventName:
+                - RegisterOrganizationalUnit
+              serviceEventDetails:
+                registerOrganizationalUnitStatus:
+                  state:
+                    - FAILED
+            - eventName:
+                - ResetEnabledBaseline
+              serviceEventDetails:
+                resetEnabledBaselineStatus:
+                  enabledBaselineDetails:
+                    statusSummary:
+                      status:
+                        - FAILED
+            - eventName:
+                - UpdateEnabledBaseline
+              serviceEventDetails:
+                updateEnabledBaselineStatus:
+                  enabledBaselineDetails:
+                    statusSummary:
+                      status:
+                        - FAILED
       Targets:
         - Arn: !GetAtt ReRegistrationFailureNotificationFunction.Arn
           Id: ReRegistrationFailureNotificationFunctionTarget
