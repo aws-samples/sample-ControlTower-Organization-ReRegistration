@@ -1,16 +1,14 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  AWS Control Tower Account Re-registeration automation V4.1 OU-Engine.
+  AWS Control Tower Account Re-registration automation V4.1 OU-Engine.
   Targets only Control Tower-managed OUs, skips the core OU discovered from the landing zone manifest, skips ROOT, supports nested OUs. for all details, please refer to https://github.com/aws-samples/sample-ControlTower-Organization-ReRegistration
 
 Parameters:
   EnableEventRule:
     Type: String
-    Default: ENABLED
-    AllowedValues:
-      - ENABLED
-      - DISABLED
-    Description: Activate or deactivate the EventBridge rule that continues the automation lifecycle.
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: "If true, the EventBridge rule is created in the ENABLED state and OU lifecycle events continue the automation. If false, the rule is created in the DISABLED state and the automation does not continue on its own."
   TagStartedKey:
     Type: String
     Default: ResetEnabledBaselineStart
@@ -48,13 +46,14 @@ Parameters:
     Default: ''
     AllowedPattern: '^\s*$|^\s*ou-[a-z0-9]{4,32}-[a-z0-9]{8,32}(\s*,\s*ou-[a-z0-9]{4,32}-[a-z0-9]{8,32})*\s*$'
     ConstraintDescription: Must be empty or a comma-separated list of valid Organizations OU IDs, such as ou-ab12-12345678,ou-ab12-87654321.
-    Description: List Of OUs To Skip
+    Description: List of OUs the automation ignores completely. An OU stays skipped until you remove its ID from this parameter.
+
   SNSNotificationEmails:
     Type: String
     Default: ''
     AllowedPattern: '^$|^\s*[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(\s*,\s*[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})*\s*$'
     ConstraintDescription: 'Must be empty or a comma-separated list of valid email addresses, such as admin@example.com,security@example.com.'
-    Description: Optional comma-separated list of email recipients that will be subscribed to SNS notifications for failed Control Tower update or re-registration lifecycle events.
+    Description: (Optional) Comma-separated list of email recipients that will be subscribed to SNS notifications for failed Control Tower update or re-registration lifecycle events.
    
 
 Metadata:
@@ -79,7 +78,7 @@ Metadata:
           - SNSNotificationEmails
     ParameterLabels:
       EnableEventRule:
-        default: Activate Or Deactivate The EventBridge Rule
+        default: Enable the EventBridge Rule
       TagStartedKey:
         default: Reset Operation Started Tag
       TagCompletedKey:
@@ -89,16 +88,17 @@ Metadata:
       AutoUpdateBaseLine:
         default: Auto-update incompatible baseline
       IgnoreErrorsOfReRegistration:
-        default: Set To Yes To Ignore Errors Of Re-Registeration Operation
+        default: Ignore OU re-registration failures
       AutomationTargetOrganizationalUnitId:
         default: Organizational Unit ID to reset first
       OUsToSkip:
-        default: comma-separated list of OU IDs that the automation must completely ignore, this list is skipped until removed from this parameter.
+        default: OU IDs to skip
       SNSNotificationEmails:
-        default: Optional comma-separated email recipients for SNS notifications when Control Tower OU re-registration fails.
+        default: Email recipients for failure notifications
 
 
 Conditions:
+  EventRuleEnabled: !Equals [!Ref EnableEventRule, 'true']
   HasAutomationTargetOrganizationalUnitId: !Not
     - !Equals
       - !Ref AutomationTargetOrganizationalUnitId
@@ -2249,7 +2249,7 @@ Resources:
             - RegisterOrganizationalUnit
             - ResetEnabledBaseline
             - UpdateEnabledBaseline
-      State: !Ref EnableEventRule
+      State: !If [EventRuleEnabled, ENABLED, DISABLED]
       Targets:
         - Arn: !GetAtt OUBaselineAutomationFunction.Arn
           Id: OUBaselineAutomationFunctionRegisterTarget
