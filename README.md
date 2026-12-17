@@ -11,8 +11,11 @@
 > This project implements a scalable, event-driven automation framework to re-register AWS Control Tower environments regardless of the status of Accounts Or Organizational Units. It automates Organizational Unit re-registration and account updates using lifecycle events, EventBridge, and Lambda, ensuring consistent baseline and control enforcement across large multi-account organizations while minimizing manual operational overhead
 ---
 
+> **Deploying for the first time?** See the [OU Engine Deployment and Operations Guide](OU-Engine-Deployment-Guide.md) for a prescriptive, console-based walkthrough with recommended parameter values. This README covers the architecture and the full configuration surface.
+
 ## Table of Contents
 
+* [OU Engine Deployment and Operations Guide](OU-Engine-Deployment-Guide.md)
 * [Overview](#overview)
   * [Understanding the Mixed Governance Problem](#understanding-the-mixed-governance-problem)
   * [Understanding the issue at scale](#why-this-becomes-challenging-at-scale)
@@ -297,7 +300,7 @@ Let’s take a look at the organizational unit Automation workflow. The diagram 
       1. A comma-separated list of OU IDs that the automation will completely ignore until they are removed from the parameter value.
       2. This parameter can be used to exclude OUs that are still undergoing remediation or investigation, allowing the automation to continue processing the remaining OUs without interruption.
 
-   7. Ignore Errors Of Re-Registeration Operation <a id="ou-parameters-7"></a>
+   7. Ignore OU re-registration failures <a id="ou-parameters-7"></a>
 
       1. If set to `Yes`, the automation will continue running even if an OU fails during the re-registration process. Otherwise, the automation will pause when the re-registration process fails.
 
@@ -310,7 +313,7 @@ Let’s take a look at the organizational unit Automation workflow. The diagram 
    9. Email Recipients for SNS Notifications <a id="ou-parameters-9"></a>
 
       1. A comma-separated list of email addresses that will receive SNS notifications if any OU fails during the registration process.
-      2. SNS notifications will be triggered whenever email recipients are configured, regardless of the value set for **[Ignore Errors Of Re-Registeration Operation](#ou-parameters-7)**.
+      2. SNS notifications will be triggered whenever email recipients are configured, regardless of the value set for **[Ignore OU re-registration failures](#ou-parameters-7)**.
 
 
 
@@ -651,6 +654,7 @@ CloudFormation begins by deploying a set of mandatory resources.
 - 2026-05-8  - V3 Closed Account Sentinel support.
 - 2026-05-12 - V4 Updating OU engine logic eleminating the need for accounts engine even for optional controls.
 - 2026-05-22 - V4.1 Updating OU engine logic to handle enabled baseline version mismatch.
+- 2026-12-17 - OU engine `EnableEventRule` now accepts `true`/`false` and defaults to `false`, matching the Accounts engine and this README. Added the OU Engine Deployment and Operations Guide.
 
 ## Notices
 
@@ -659,7 +663,8 @@ Customers are responsible for making their own independent assessment of the inf
 This library is licensed under the MIT-0 License. See the [LICENSE](LICENSE) file.
 
 ## Authors
-- [Karim Omar, Cloud Support Engineer](https://www.linkedin.com/in/karim-omar-374a2140a)
+- [Karim Omar, Senior Cloud Support Engineer](https://www.linkedin.com/in/karim-omar-374a2140a)
+- [Jayid Alam, Senior Cloud Support Engineer](https://www.linkedin.com/in/jayid-07)
 
 ## Security
 
